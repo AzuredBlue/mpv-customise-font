@@ -388,8 +388,8 @@ local function get_default_font_and_styles()
     local video_duration = mp.get_property_native("duration") or 0
     local seek_time = 0
     if video_duration > 0 then
-        -- Seek to a halfway point to avoid the opening and ending
-        seek_time = video_duration * 0.65
+        -- Seek to the middle to avoid the opening and ending
+        seek_time = video_duration * 0.5
     end
 
     local scale = get_playres_scale()
@@ -401,7 +401,7 @@ local function get_default_font_and_styles()
         "-loglevel", "quiet", 
         "-ss", string.format("%.2f", seek_time),
         "-i", path, 
-        "-t", "45",
+        "-t", "60",
         "-map", "0:" .. track["ff-index"], 
         "-f", "ass", 
         "-"
