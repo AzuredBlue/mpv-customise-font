@@ -23,6 +23,8 @@ local track_generation = 0
 
 -- Forward declarations
 local parsed_style_map = nil
+-- Style names in the order they appear in the file, so guessing is deterministic
+local parsed_style_order = nil
 local apply_ass_style = nil
 local prefix_style = nil
 local should_conserve = nil
@@ -161,6 +163,7 @@ end
 local function build_style_map()
     if parsed_style_map then return end
     parsed_style_map = {}
+    parsed_style_order = {}
     
     if not sub_data then return end
 
@@ -173,6 +176,9 @@ local function build_style_map()
             local name = params[1]
             local fontname = params[2]
             local fontsize = params[3]
+            if not parsed_style_map[name] then
+                table.insert(parsed_style_order, name)
+            end
             parsed_style_map[name] = { 
                 font = fontname, 
                 size = tonumber(fontsize) or 0,
@@ -208,16 +214,26 @@ local function guess_font_from_metadata()
     local scale = get_playres_scale()
     local minimum_size = math.floor(18 * scale + 0.5)
 
+    -- Styles with these exact names are almost always the dialogue style
+    local preferred = { default = true, main = true, dialogue = true, dialog = true }
+
     local freq = {}
+    local named = {}
     local styleDetails = {}
     local orderKeys = {}
     local max_freq = 0
     local max_count = 0
     printDebug("Fonts guessing from:")
     
-    for name, info in pairs(parsed_style_map) do
+    for _, name in ipairs(parsed_style_order) do
+         local info = parsed_style_map[name]
          if not matches_blacklist(name) and info.size > minimum_size then
             local key = info.font .. "|" .. info.size
+
+            -- "Default" in Arial is the untouched Aegisub template style, usually unused
+            if preferred[name:lower()] and info.font:lower() ~= "arial" then
+                named[key] = (named[key] or 0) + 1
+            end
 
             if not freq[key] then
                 freq[key] = 0
@@ -262,8 +278,18 @@ local function guess_font_from_metadata()
     -- Choose the key to replace
     local chosenKey, firstTiedKey = nil, nil
 
-    -- Choose the most common key
+    -- Prefer the key with a dialogue-like style name, the most common one if there are several
+    local best_named = 0
     for _, key in ipairs(orderKeys) do
+        local count = named[key] or 0
+        if count > best_named or (count > 0 and count == best_named and freq[key] > freq[chosenKey]) then
+            chosenKey, best_named = key, count
+        end
+    end
+
+    -- Otherwise choose the most common key
+    for _, key in ipairs(orderKeys) do
+        if chosenKey then break end
         if freq[key] == max_freq then
             -- Choose from the ones that are the most common
             if not firstTiedKey then
@@ -765,6 +791,7 @@ mp.observe_property("current-tracks/sub", "native", function(name, value)
     ass_subtitle = nil
     cached_scale = nil
     parsed_style_map = nil
+    parsed_style_order = nil
     if is_ass_subtitle() then
         printDebug("Detected change in subtitle tracks!")
         sub_data = mp.get_property("sub-ass-extradata") or ""
