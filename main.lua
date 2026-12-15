@@ -21,6 +21,14 @@ local abort_handle = nil
 -- Incremented on every subtitle track change, so stale FFmpeg results are discarded
 local track_generation = 0
 
+-- Reading the cached subtitle lines, before falling back to FFmpeg
+local probe_timer = nil
+local probe_lines = {}
+local probe_start = 0
+local PROBE_DEADLINE = 2
+-- The user's demuxer-readahead-secs, while it is raised for probing
+local probe_readahead = nil
+
 -- Forward declarations
 local parsed_style_map = nil
 -- Style names in the order they appear in the file, so guessing is deterministic
@@ -42,6 +50,9 @@ local options = {
     set_sub_pos = true,
     -- If it should only try to modify the font used for subtitles, instead of all
     only_modify_default_font = true,
+    -- Without cache=yes, temporarily read further ahead so the default font can be found
+    -- from the cached subtitle lines instead of ffmpeg
+    raise_readahead = false,
     -- If not nil, it will override the ass font size with this value, multiplied by the scale factor
     -- from PlayResX. I would recommend around ~26
     ass_font_size = 0,
@@ -356,26 +367,176 @@ local function abort_ffmpeg()
     end
 end
 
-local function get_default_font_and_styles()
-    -- Heuristic guess of the "default" font, based on the most used style.
-    guess_font_from_metadata()
+local function stop_probe()
+    if probe_timer then
+        probe_timer:kill()
+        probe_timer = nil
+    end
+    if probe_readahead then
+        mp.set_property_number("demuxer-readahead-secs", probe_readahead)
+        probe_readahead = nil
+    end
+end
 
-    -- Apply the guessed styles immediately
+-- Find the most used font+size combination in "Dialogue:" lines and apply it.
+-- With min_votes, only a clear winner is accepted.
+local function apply_detected_font(content, source, start_time, min_votes)
+    local scale = get_playres_scale()
+    local minimum_size = math.floor(18 * scale + 0.5)
+
+    local style_usage = {}
+
+    for style, text in content:gmatch("Dialogue:%s*[^,]*,[^,]*,[^,]*,([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,([^\r\n]*)") do
+            -- Ignore lines with complex inline ASS override tags
+            local is_sign = text:match("\\[%a]+%(") or text:match("\\p[1-9]") or text:match("\\f[snra]")
+            if not is_sign then
+                style = style:match("^%s*(.-)%s*$")
+                local info = parsed_style_map[style]
+                if info and not matches_blacklist(style) and info.size > minimum_size then
+                    style_usage[style] = (style_usage[style] or 0) + 1
+                end
+            end
+    end
+
+    local font_size_usage = {}
+    local max_usage = 0
+    local total_usage = 0
+    local most_used_key = nil
+
+    for style, count in pairs(style_usage) do
+        local info = parsed_style_map[style]
+        if info then
+            local key = info.font .. "|" .. info.size
+            font_size_usage[key] = (font_size_usage[key] or 0) + count
+            total_usage = total_usage + count
+
+            if font_size_usage[key] > max_usage then
+                max_usage = font_size_usage[key]
+                most_used_key = key
+            end
+        end
+    end
+
+    if not most_used_key then
+        return false
+    end
+
+    if min_votes and (max_usage < min_votes or max_usage < 0.8 * total_usage) then
+        return false
+    end
+
+    local end_time = mp.get_time()
+    local duration_taken = end_time - start_time
+
+    local target_font, target_size_str = most_used_key:match("^(.-)|(.*)$")
+    local target_size = tonumber(target_size_str) or 0
+
+    default_styles = {}
+    matching_styles = {}
+
+    for name, info in pairs(parsed_style_map) do
+        if info.font == target_font and math.abs(info.size - target_size) <= 1 then
+            local style_data = {
+                name = name,
+                font = info.font,
+                size = info.size,
+                primary_color = info.primary_color,
+                secondary_color = info.secondary_color,
+                outline_color = info.outline_color,
+                back_color = info.back_color
+            }
+            table.insert(default_styles, style_data)
+            table.insert(matching_styles, name)
+            matching_styles[name] = style_data
+        end
+    end
+
+    local style_list = table.concat(matching_styles, ", ")
+    print(string.format("%s detected font: %s (Size: %s) used by [%s] (%.4fs)", source, target_font, target_size, style_list, duration_taken))
+
+    -- Apply the new detected default style
     apply_ass_style()
+    return true
+end
 
-    -- Every style is modified, no need to find the default one
-    if not options.only_modify_default_font then
+-- Read cached future lines with their ASS style, without seeking.
+-- Shifting sub-delay makes a future line the "current" one for sub-text/ass-full.
+-- Everything runs as a single command list, so other scripts never see the temporary delay.
+-- The video thread can still draw a frame in between, so subtitles are hidden during the list,
+-- and it only runs when nothing is on screen, so hiding them changes nothing either.
+local function probe_cached_lines(probed)
+    local now = mp.get_property_number("time-pos")
+    local delay = mp.get_property_number("sub-delay")
+    local visibility = mp.get_property("sub-visibility")
+    local lines = mp.get_property_native("sub-lines")
+    if not now or not delay or not visibility or not lines then
         return
     end
 
-    -- The heuristic approach can fail sometimes, so try to find the actual default font using ffmpeg
-    -- It is slower, hence we apply the heuristic first since it's basically instant.
-
-    -- Don't bother with only 1 style, thats the default.
-    if style_combinations == 1 then
+    if (mp.get_property("sub-text/ass-full") or "") ~= "" then
         return
     end
+    for _, line in ipairs(lines) do
+        if line.start > now - 0.05 and line.start < now + 0.5 then
+            return
+        end
+    end
 
+    local duration = mp.get_property_number("duration") or math.huge
+    local candidates = {}
+    for _, line in ipairs(lines) do
+        local length = (line["end"] or line.start) - line.start
+        -- Skip very short or long lines and the ending
+        if length >= 0.4 and length <= 9 and line.start < duration * 0.9 and not probed[line.start] then
+            table.insert(candidates, line)
+        end
+    end
+
+    local count = math.min(32, #candidates)
+    if count == 0 then
+        -- Every cached line has been probed
+        return true
+    end
+
+    local name = mp.get_script_name()
+    local commands = { "no-osd set sub-visibility no" }
+    for i = 1, count do
+        -- Spread the probes over all cached lines
+        local line = candidates[math.floor((i - 0.5) * #candidates / count) + 1]
+        probed[line.start] = true
+        table.insert(commands, string.format("no-osd set sub-delay %.17g", now - (line.start + line["end"]) / 2))
+        table.insert(commands, string.format('expand-properties script-message-to %s probe-line %d "${sub-text/ass-full}"', name, track_generation))
+    end
+    table.insert(commands, string.format("no-osd set sub-delay %.17g", delay))
+    table.insert(commands, "no-osd set sub-visibility " .. visibility)
+    table.insert(commands, string.format("script-message-to %s probe-done %d", name, track_generation))
+    mp.command(table.concat(commands, "; "))
+end
+
+mp.register_script_message("probe-line", function(generation, text)
+    if tonumber(generation) ~= track_generation then
+        return
+    end
+    for line in text:gmatch("[^\r\n]+") do
+        -- A line can be probed twice when lines overlap, only count it once
+        probe_lines[line] = true
+    end
+end)
+
+mp.register_script_message("probe-done", function(generation)
+    if tonumber(generation) ~= track_generation or not probe_timer or not parsed_style_map then
+        return
+    end
+    local content = {}
+    for line in pairs(probe_lines) do
+        table.insert(content, line)
+    end
+    if apply_detected_font(table.concat(content, "\n"), "Cached subtitles", probe_start, 8) then
+        stop_probe()
+    end
+end)
+
+local function run_ffmpeg(start_time)
     local path = mp.get_property("path")
     local track = mp.get_property_native("current-tracks/sub")
     
@@ -383,17 +544,12 @@ local function get_default_font_and_styles()
         return
     end
 
-    local start_time = mp.get_time()
-    
     local video_duration = mp.get_property_native("duration") or 0
     local seek_time = 0
     if video_duration > 0 then
         -- Seek to the middle to avoid the opening and ending
         seek_time = video_duration * 0.5
     end
-
-    local scale = get_playres_scale()
-    local minimum_size = math.floor(18 * scale + 0.5)
 
     -- Take a sample of the subtitle track to get the most used font+size combination
     local args = {
@@ -437,74 +593,68 @@ local function get_default_font_and_styles()
             return
         end
 
-        local style_usage = {}
-
-        for style, text in content:gmatch("Dialogue:%s*[^,]*,[^,]*,[^,]*,([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,([^\r\n]*)") do
-                -- Ignore lines with complex inline ASS override tags
-                local is_sign = text:match("\\[%a]+%(") or text:match("\\p[1-9]") or text:match("\\f[snra]")
-                if not is_sign then
-                    style = style:match("^%s*(.-)%s*$")
-                    local info = parsed_style_map[style]
-                    if info and not matches_blacklist(style) and info.size > minimum_size then
-                        style_usage[style] = (style_usage[style] or 0) + 1
-                    end
-                end
-        end
-
-        local font_size_usage = {}
-        local max_usage = 0
-        local most_used_key = nil
-
-        for style, count in pairs(style_usage) do
-            local info = parsed_style_map[style]
-            if info then
-                local key = info.font .. "|" .. info.size
-                font_size_usage[key] = (font_size_usage[key] or 0) + count
-                
-                if font_size_usage[key] > max_usage then
-                    max_usage = font_size_usage[key]
-                    most_used_key = key
-                end
-            end
-        end
-        
-        local end_time = mp.get_time()
-        local duration_taken = end_time - start_time
-        
-        if most_used_key then
-            local target_font, target_size_str = most_used_key:match("^(.-)|(.*)$")
-            local target_size = tonumber(target_size_str) or 0
-            
-            default_styles = {}
-            matching_styles = {}
-            
-            for name, info in pairs(parsed_style_map) do
-                if info.font == target_font and math.abs(info.size - target_size) <= 1 then
-                    local style_data = {
-                        name = name,
-                        font = info.font,
-                        size = info.size,
-                        primary_color = info.primary_color,
-                        secondary_color = info.secondary_color,
-                        outline_color = info.outline_color,
-                        back_color = info.back_color
-                    }
-                    table.insert(default_styles, style_data)
-                    table.insert(matching_styles, name)
-                    matching_styles[name] = style_data
-                end
-            end
-            
-            local style_list = table.concat(matching_styles, ", ")
-            print(string.format("FFmpeg detected font: %s (Size: %s) used by [%s] (%.4fs)", target_font, target_size, style_list, duration_taken))
-            
-            -- Apply the new detected default style
-            apply_ass_style()
-        else 
-            printDebug(string.format("Could not detect font (%.4fs)", duration_taken))
+        if not apply_detected_font(content, "FFmpeg", start_time) then
+            printDebug(string.format("Could not detect font (%.4fs)", mp.get_time() - start_time))
         end
     end)
     abort_handle = handle
+end
+
+local function get_default_font_and_styles()
+    -- Heuristic guess of the "default" font, based on the most used style.
+    guess_font_from_metadata()
+
+    -- Apply the guessed styles immediately
+    apply_ass_style()
+
+    -- Every style is modified, no need to find the default one
+    if not options.only_modify_default_font then
+        return
+    end
+
+    -- The heuristic approach can fail sometimes, so try to find the actual default font
+    -- from the cached subtitle lines, then using ffmpeg.
+    -- They are slower, hence we apply the heuristic first since it's basically instant.
+
+    -- Don't bother with only 1 style, thats the default.
+    if style_combinations == 1 then
+        return
+    end
+
+    local start_time = mp.get_time()
+
+    -- Probing segmented files (ordered chapters, EDL, discs) would switch the subtitle segment for good
+    local demuxer = mp.get_property("current-demuxer")
+    if demuxer == "timeline" or demuxer == "disc" then
+        run_ffmpeg(start_time)
+        return
+    end
+
+    -- Without the cache only ~1s of embedded subtitles is read ahead, too little to probe.
+    -- If enabled, read further ahead while probing (still limited by demuxer-max-bytes).
+    -- External subtitle files are always loaded whole.
+    local track = mp.get_property_native("current-tracks/sub")
+    if mp.get_property("cache") ~= "yes" and not (track and track.external) then
+        if not options.raise_readahead then
+            run_ffmpeg(start_time)
+            return
+        end
+        probe_readahead = mp.get_property_number("demuxer-readahead-secs")
+        mp.set_property_number("demuxer-readahead-secs", 3600)
+    end
+
+    local probed = {}
+    probe_lines = {}
+    probe_start = start_time
+    probe_timer = mp.add_periodic_timer(0.25, function()
+        -- No need to wait for the deadline if every line has been probed and no more are being read
+        if mp.get_time() - start_time > PROBE_DEADLINE
+            or (probe_cached_lines(probed) and mp.get_property_bool("demuxer-cache-idle")) then
+            stop_probe()
+            printDebug("Not enough cached subtitle lines, using FFmpeg")
+            run_ffmpeg(start_time)
+        end
+    end)
 end
 
 should_conserve = function()
@@ -787,6 +937,7 @@ mp.observe_property("current-tracks/sub", "native", function(name, value)
 
     track_generation = track_generation + 1
     abort_ffmpeg()
+    stop_probe()
 
     ass_subtitle = nil
     cached_scale = nil
