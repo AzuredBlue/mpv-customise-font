@@ -26,6 +26,8 @@ local probe_timer = nil
 local probe_lines = {}
 local probe_start = 0
 local PROBE_DEADLINE = 2
+-- Each probed line queues one script message, and mpv drops events past 1000 per script
+local PROBE_BATCH = 800
 -- The user's demuxer-readahead-secs, while it is raised for probing
 local probe_readahead = nil
 
@@ -496,7 +498,8 @@ local function probe_cached_lines(probed)
         end
     end
 
-    local count = math.min(32, #candidates)
+    -- Lines probed on earlier ticks are skipped, so each tick only reads newly cached lines
+    local count = math.min(PROBE_BATCH, #candidates)
     if count == 0 then
         -- Every cached line has been probed
         return true
