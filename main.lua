@@ -473,8 +473,12 @@ local function probe_cached_lines(probed)
         return
     end
 
-    if (mp.get_property("sub-text/ass-full") or "") ~= "" then
-        return
+    -- Empty events (no text, or only override tags) draw nothing, so they don't count as on screen
+    for event in (mp.get_property("sub-text/ass-full") or ""):gmatch("[^\r\n]+") do
+        local text = event:match("^Dialogue:[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$") or event
+        if text:gsub("{[^}]*}", ""):match("%S") then
+            return
+        end
     end
     for _, line in ipairs(lines) do
         if line.start > now - 0.05 and line.start < now + 0.5 then
