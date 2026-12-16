@@ -13,7 +13,7 @@ cd ~/.config/mpv/scripts
 git clone https://github.com/AzuredBlue/mpv-customise-font.git
 ```
 
-`ffmpeg` should be available in your `PATH` for the most accurate default font detection. Without it, only the heuristic and the cached subtitle lines are used (see [How it works](#how-it-works)).
+`ffmpeg` should be available in your `PATH` for the most accurate default font detection. Without it, detection relies on the heuristic, local ASS files and cached subtitle lines (see [How it works](#how-it-works)).
 
 ## Usage
 
@@ -74,4 +74,8 @@ The disadvantage of simply using an override, is that it won't work on all files
 To fix this, we can simply get the PlayRes it uses, and divide it by the default PlayRes values. This gives us a scale factor that we can use
 to multiply the overrides values. If the video isn't 16:9, `LayoutResX`/`LayoutResY` are also reset, since they can mess up the subtitles.
 
-For guessing the default font, first it uses a heuristic approach, picking the most popular font + size combination among the styles (ignoring blacklisted and small styles). If there is more than one combination, it reads the subtitle lines mpv has already cached (with `cache=yes`, external subtitle files, or `raise_readahead`), and picks the font + size used by a clear majority of the dialogue lines. If there aren't enough cached lines within 2 seconds, it uses `ffmpeg` to analyse 60 seconds of the subtitles, starting at 50% of the video to avoid the opening and ending, and picks the font + size used by the most dialogue lines. Only the styles matching that font are overridden.
+The script immediately guesses the dialogue font from the most common font and size among eligible styles, ignoring blacklisted and small styles. If several combinations remain, it checks actual dialogue usage. For local external `.ass` files up to 4 MiB, it reads the whole file directly.
+
+With `cache=yes`, external subtitles or `raise_readahead`, the script can sample up to 64 cached lines at a time during gaps in subtitles. A font and size must win at least 80% of the votes across at least eight distinct start times. Multiple layers with the same font, size and start time count once.
+
+If sampling is unavailable or inconclusive after two seconds, the script uses `ffmpeg` to analyse 60 seconds of subtitles starting halfway through the video. Only styles matching the selected font and size are overridden.

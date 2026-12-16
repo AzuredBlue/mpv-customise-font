@@ -26,8 +26,8 @@ local probe_timer = nil
 local probe_lines = {}
 local probe_start = 0
 local PROBE_DEADLINE = 2
--- Each probed line queues one script message, and mpv drops events past 1000 per script
-local PROBE_BATCH = 800
+-- Keep the time spent hiding subtitles short, even on fully cached tracks
+local PROBE_BATCH = 64
 -- The user's demuxer-readahead-secs, while it is raised for probing
 local probe_readahead = nil
 
@@ -386,35 +386,31 @@ local function apply_detected_font(content, source, start_time, min_votes)
     local scale = get_playres_scale()
     local minimum_size = math.floor(18 * scale + 0.5)
 
-    local style_usage = {}
-
-    for style, text in content:gmatch("Dialogue:%s*[^,]*,[^,]*,[^,]*,([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,([^\r\n]*)") do
-            -- Ignore lines with complex inline ASS override tags
-            local is_sign = text:match("\\[%a]+%(") or text:match("\\p[1-9]") or text:match("\\f[snra]")
-            if not is_sign then
-                style = style:match("^%s*(.-)%s*$")
-                local info = parsed_style_map[style]
-                if info and not matches_blacklist(style) and info.size > minimum_size then
-                    style_usage[style] = (style_usage[style] or 0) + 1
-                end
-            end
-    end
-
     local font_size_usage = {}
+    local seen = {}
     local max_usage = 0
     local total_usage = 0
     local most_used_key = nil
 
-    for style, count in pairs(style_usage) do
+    for event in content:gmatch("[^\r\n]+") do
+        local start, style, text = event:match("^Dialogue:[^,]*,([^,]+),[^,]*,([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$")
+        style = style and style:match("^%s*(.-)%s*$")
         local info = parsed_style_map[style]
-        if info then
+        -- Ignore empty lines and complex inline ASS override tags
+        local is_sign = text and (text:match("\\[%a]+%(") or text:match("\\p[1-9]") or text:match("\\f[snra]"))
+        if info and not is_sign and text:gsub("{[^}]*}", ""):match("%S")
+            and not matches_blacklist(style) and info.size > minimum_size then
             local key = info.font .. "|" .. info.size
-            font_size_usage[key] = (font_size_usage[key] or 0) + count
-            total_usage = total_usage + count
-
-            if font_size_usage[key] > max_usage then
-                max_usage = font_size_usage[key]
-                most_used_key = key
+            -- Multiple layers of the same subtitle only get one vote per font and size
+            seen[key] = seen[key] or {}
+            if not seen[key][start] then
+                seen[key][start] = true
+                font_size_usage[key] = (font_size_usage[key] or 0) + 1
+                total_usage = total_usage + 1
+                if font_size_usage[key] > max_usage then
+                    max_usage = font_size_usage[key]
+                    most_used_key = key
+                end
             end
         end
     end
@@ -482,8 +478,10 @@ local function probe_cached_lines(probed)
             return
         end
     end
+    local sub_now = now - delay
+    local guard = 0.5 * mp.get_property_number("speed", 1)
     for _, line in ipairs(lines) do
-        if line.start > now - 0.05 and line.start < now + 0.5 then
+        if line.start > sub_now - 0.05 and line.start < sub_now + guard then
             return
         end
     end
@@ -551,6 +549,12 @@ local function run_ffmpeg(start_time)
         return
     end
 
+    local input = path
+    if track.external then
+        input = track["external-filename"]
+        if not input then return end
+    end
+
     local video_duration = mp.get_property_native("duration") or 0
     local seek_time = 0
     if video_duration > 0 then
@@ -563,7 +567,7 @@ local function run_ffmpeg(start_time)
         "ffmpeg", 
         "-loglevel", "quiet", 
         "-ss", string.format("%.2f", seek_time),
-        "-i", path, 
+        "-i", input,
         "-t", "60",
         "-map", "0:" .. track["ff-index"], 
         "-f", "ass", 
@@ -607,6 +611,20 @@ local function run_ffmpeg(start_time)
     abort_handle = handle
 end
 
+-- Bound synchronous reads on the script thread. Larger files use the normal probe.
+local function read_external_ass(path)
+    if not path or not path:lower():match("%.ass$") then return end
+    local limit = 4 * 1024 * 1024
+    local info = utils.file_info(path)
+    if not info or not info.is_file or info.size > limit then return end
+
+    local file = io.open(path, "rb")
+    if not file then return end
+    local content = file:read(limit + 1)
+    file:close()
+    if content and #content <= limit then return content end
+end
+
 local function get_default_font_and_styles()
     -- Heuristic guess of the "default" font, based on the most used style.
     guess_font_from_metadata()
@@ -630,9 +648,20 @@ local function get_default_font_and_styles()
 
     local start_time = mp.get_time()
 
+    local track = mp.get_property_native("current-tracks/sub")
+    if track and track.external then
+        local content = read_external_ass(track["external-filename"])
+        if content and apply_detected_font(content, "External ASS", start_time) then
+            return
+        end
+    end
+
     -- Probing segmented files (ordered chapters, EDL, discs) would switch the subtitle segment for good
     local demuxer = mp.get_property("current-demuxer")
-    if demuxer == "timeline" or demuxer == "disc" then
+    if demuxer == "timeline" or demuxer == "disc"
+        or mp.get_property("play-direction") == "backward"
+        or mp.get_property_number("sub-speed", 1) ~= 1
+        or mp.get_property_number("sub-fps", 0) ~= 0 then
         run_ffmpeg(start_time)
         return
     end
@@ -640,7 +669,6 @@ local function get_default_font_and_styles()
     -- Without the cache only ~1s of embedded subtitles is read ahead, too little to probe.
     -- If enabled, read further ahead while probing (still limited by demuxer-max-bytes).
     -- External subtitle files are always loaded whole.
-    local track = mp.get_property_native("current-tracks/sub")
     if mp.get_property("cache") ~= "yes" and not (track and track.external) then
         if not options.raise_readahead then
             run_ffmpeg(start_time)
