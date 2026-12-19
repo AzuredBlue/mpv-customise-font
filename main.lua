@@ -17,19 +17,23 @@ local sub_data = nil
 
 local style_combinations = 0
 
-local abort_handle = nil
--- Incremented on every subtitle track change, so stale FFmpeg results are discarded
+-- Incremented on every subtitle track change, so stale probe results are discarded
 local track_generation = 0
 
--- Reading the cached subtitle lines, before falling back to FFmpeg
+-- Reading the cached subtitle lines
 local probe_timer = nil
 local probe_lines = {}
 local probe_start = 0
-local PROBE_DEADLINE = 2
+-- The winner needs this many lines, spread over more seconds than an opening lasts
+local PROBE_MIN_VOTES = 8
+local PROBE_MIN_SPAN = 100
 -- Keep the time spent hiding subtitles short, even on fully cached tracks
 local PROBE_BATCH = 64
 -- The user's demuxer-readahead-secs, while it is raised for probing
 local probe_readahead = nil
+local RAISED_READAHEAD = 3600
+-- Seconds after which it is restored, even if no font was found yet
+local READAHEAD_LIMIT = 30
 
 -- Forward declarations
 local parsed_style_map = nil
@@ -53,8 +57,8 @@ local options = {
     -- If it should only try to modify the font used for subtitles, instead of all
     only_modify_default_font = true,
     -- Without cache=yes, temporarily read further ahead so the default font can be found
-    -- from the cached subtitle lines instead of ffmpeg
-    raise_readahead = false,
+    -- from the cached subtitle lines sooner
+    raise_readahead = true,
     -- If not nil, it will override the ass font size with this value, multiplied by the scale factor
     -- from PlayResX. I would recommend around ~26
     ass_font_size = 0,
@@ -362,11 +366,12 @@ local function guess_font_from_metadata()
         style_list_str))
 end
 
-local function abort_ffmpeg()
-    if abort_handle then
-        mp.abort_async_command(abort_handle)
-        abort_handle = nil
+local function restore_readahead()
+    -- Leave it alone if the user changed it in the meantime
+    if probe_readahead and mp.get_property_number("demuxer-readahead-secs") == RAISED_READAHEAD then
+        mp.set_property_number("demuxer-readahead-secs", probe_readahead)
     end
+    probe_readahead = nil
 end
 
 local function stop_probe()
@@ -374,15 +379,12 @@ local function stop_probe()
         probe_timer:kill()
         probe_timer = nil
     end
-    if probe_readahead then
-        mp.set_property_number("demuxer-readahead-secs", probe_readahead)
-        probe_readahead = nil
-    end
+    restore_readahead()
 end
 
 -- Find the most used font+size combination in "Dialogue:" lines and apply it.
--- With min_votes, only a clear winner is accepted.
-local function apply_detected_font(content, source, start_time, min_votes)
+-- With clear_winner, it needs enough votes over enough time, as content is only a part of the track.
+local function apply_detected_font(content, source, start_time, clear_winner)
     local scale = get_playres_scale()
     local minimum_size = math.floor(18 * scale + 0.5)
 
@@ -391,6 +393,7 @@ local function apply_detected_font(content, source, start_time, min_votes)
     local max_usage = 0
     local total_usage = 0
     local most_used_key = nil
+    local first_start, last_start = {}, {}
 
     for event in content:gmatch("[^\r\n]+") do
         local start, style, text = event:match("^Dialogue:[^,]*,([^,]+),[^,]*,([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$")
@@ -407,6 +410,10 @@ local function apply_detected_font(content, source, start_time, min_votes)
                 seen[key][start] = true
                 font_size_usage[key] = (font_size_usage[key] or 0) + 1
                 total_usage = total_usage + 1
+                local h, m, s = start:match("(%d+):(%d+):([%d%.]+)")
+                local seconds = h and h * 3600 + m * 60 + s or 0
+                first_start[key] = math.min(first_start[key] or seconds, seconds)
+                last_start[key] = math.max(last_start[key] or seconds, seconds)
                 if font_size_usage[key] > max_usage then
                     max_usage = font_size_usage[key]
                     most_used_key = key
@@ -419,7 +426,8 @@ local function apply_detected_font(content, source, start_time, min_votes)
         return false
     end
 
-    if min_votes and (max_usage < min_votes or max_usage < 0.8 * total_usage) then
+    if clear_winner and (max_usage < PROBE_MIN_VOTES or max_usage < 0.8 * total_usage
+        or last_start[most_used_key] - first_start[most_used_key] < PROBE_MIN_SPAN) then
         return false
     end
 
@@ -536,80 +544,10 @@ mp.register_script_message("probe-done", function(generation)
     for line in pairs(probe_lines) do
         table.insert(content, line)
     end
-    if apply_detected_font(table.concat(content, "\n"), "Cached subtitles", probe_start, 8) then
+    if apply_detected_font(table.concat(content, "\n"), "Cached subtitles", probe_start, true) then
         stop_probe()
     end
 end)
-
-local function run_ffmpeg(start_time)
-    local path = mp.get_property("path")
-    local track = mp.get_property_native("current-tracks/sub")
-    
-    if not path or not track or not track["ff-index"] then
-        return
-    end
-
-    local input = path
-    if track.external then
-        input = track["external-filename"]
-        if not input then return end
-    end
-
-    local video_duration = mp.get_property_native("duration") or 0
-    local seek_time = 0
-    if video_duration > 0 then
-        -- Seek to the middle to avoid the opening and ending
-        seek_time = video_duration * 0.5
-    end
-
-    -- Take a sample of the subtitle track to get the most used font+size combination
-    local args = {
-        "ffmpeg", 
-        "-loglevel", "quiet", 
-        "-ss", string.format("%.2f", seek_time),
-        "-i", input,
-        "-t", "60",
-        "-map", "0:" .. track["ff-index"], 
-        "-f", "ass", 
-        "-"
-    }
-
-    -- Abort any pending FFmpeg process from a previous call
-    abort_ffmpeg()
-
-    local generation = track_generation
-    local handle
-    handle = mp.command_native_async({
-        name = "subprocess",
-        args = args,
-        capture_stdout = true,
-        capture_stderr = true
-    }, function(success, res, err)
-        -- An aborted process can finish after a new one started, don't clear the new handle
-        if abort_handle == handle then
-            abort_handle = nil
-        end
-
-        if not success or not res or res.status ~= 0 then
-            return
-        end
-
-        -- The subtitle track changed while FFmpeg was running
-        if generation ~= track_generation or mp.get_property("path") ~= path or not parsed_style_map then
-            return
-        end
-
-        local content = res.stdout
-        if not content or content == "" then
-            return
-        end
-
-        if not apply_detected_font(content, "FFmpeg", start_time) then
-            printDebug(string.format("Could not detect font (%.4fs)", mp.get_time() - start_time))
-        end
-    end)
-    abort_handle = handle
-end
 
 -- Bound synchronous reads on the script thread. Larger files use the normal probe.
 local function read_external_ass(path)
@@ -638,8 +576,7 @@ local function get_default_font_and_styles()
     end
 
     -- The heuristic approach can fail sometimes, so try to find the actual default font
-    -- from the cached subtitle lines, then using ffmpeg.
-    -- They are slower, hence we apply the heuristic first since it's basically instant.
+    -- from the subtitle lines. It is slower, hence we apply the heuristic first since it's basically instant.
 
     -- Don't bother with only 1 style, thats the default.
     if style_combinations == 1 then
@@ -662,32 +599,46 @@ local function get_default_font_and_styles()
         or mp.get_property("play-direction") == "backward"
         or mp.get_property_number("sub-speed", 1) ~= 1
         or mp.get_property_number("sub-fps", 0) ~= 0 then
-        run_ffmpeg(start_time)
         return
     end
 
     -- Without the cache only ~1s of embedded subtitles is read ahead, too little to probe.
     -- If enabled, read further ahead while probing (still limited by demuxer-max-bytes).
     -- External subtitle files are always loaded whole.
-    if mp.get_property("cache") ~= "yes" and not (track and track.external) then
-        if not options.raise_readahead then
-            run_ffmpeg(start_time)
-            return
+    local external = track and track.external
+    if options.raise_readahead and mp.get_property("cache") ~= "yes" and not external then
+        local readahead = mp.get_property_number("demuxer-readahead-secs")
+        if readahead and readahead < RAISED_READAHEAD then
+            probe_readahead = readahead
+            mp.set_property_number("demuxer-readahead-secs", RAISED_READAHEAD)
         end
-        probe_readahead = mp.get_property_number("demuxer-readahead-secs")
-        mp.set_property_number("demuxer-readahead-secs", 3600)
     end
 
     local probed = {}
+    -- How far the cache reached when every line in it had been probed
+    local probed_until = nil
     probe_lines = {}
     probe_start = start_time
     probe_timer = mp.add_periodic_timer(0.25, function()
-        -- No need to wait for the deadline if every line has been probed and no more are being read
-        if mp.get_time() - start_time > PROBE_DEADLINE
-            or (probe_cached_lines(probed) and mp.get_property_bool("demuxer-cache-idle")) then
-            stop_probe()
-            printDebug("Not enough cached subtitle lines, using FFmpeg")
-            run_ffmpeg(start_time)
+        if mp.get_time() - start_time > READAHEAD_LIMIT then
+            restore_readahead()
+        end
+
+        -- Wait until more lines could have been read, unless everything already is
+        local cache = mp.get_property_native("demuxer-cache-state") or {}
+        local cache_end = cache["cache-end"] or 0
+        local complete = external or cache["eof-cached"]
+        if probed_until and not complete and math.abs(cache_end - probed_until) < 10 then
+            return
+        end
+
+        probed_until = nil
+        if probe_cached_lines(probed) then
+            probed_until = cache_end
+            if complete then
+                printDebug("No clear default font in the subtitle lines, keeping the guessed one")
+                stop_probe()
+            end
         end
     end)
 end
@@ -971,7 +922,6 @@ mp.observe_property("current-tracks/sub", "native", function(name, value)
     end
 
     track_generation = track_generation + 1
-    abort_ffmpeg()
     stop_probe()
 
     ass_subtitle = nil
