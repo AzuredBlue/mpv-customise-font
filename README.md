@@ -19,24 +19,39 @@ No other programs are needed. mpv 0.42 or newer is recommended, as older version
 
 Press `k` to cycle forwards, `K` to cycle backwards, and `Ctrl+k` to toggle between the normal and alternate font size (the normal size multiplied by `alternate_font_scale`). You can also press `Ctrl+r` to reload the styles and apply any modifications you made to `custom-styles.lua` on-the-fly.
 
+### Live editing
+
+Press `Alt+k` to edit styles live. Pause on a subtitle to see each change on the same line.
+
+Enter saves edits directly to `custom-styles.lua`, creating it if needed. Esc discards pending changes. Existing ASS strings stay strings, and edits to table presets override shared defaults only for the selected preset. Setting Blur to Auto uses `blur = false` to override a shared blur value.
+
 ### Custom styles
 
-To add your own fonts and custom styles without them being overwritten when updating the script, create a file named `custom-styles.lua` in the script's directory and add your font styles there. It replaces the built-in list from `styles.lua`.
-
-Example `custom-styles.lua`:
+Create `custom-styles.lua` in the script directory to replace the built-in list. Existing lists of ASS strings still work unchanged. You can also mix strings and tables, with optional shared defaults for the tables.
 
 ```lua
 return {
-    "FontName=Netflix Sans,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H00000000,Bold=-1,Outline=1.3,Shadow=0,Blur=7",
-    "FontName=Gandhi Sans,Bold=1,Outline=1.2,Shadow=0.6666,ShadowX=2,ShadowY=2",
-    "FontName=Trebuchet MS,Bold=1,Outline=1.8,Shadow=1,ShadowX=2,ShadowY=2",
-    ""
+    defaults = {
+        bold = true,
+        color = "#FFFFFF",
+        outline = 1.2,
+        outline_color = "#000000",
+        shadow = 0.5,
+        shadow_color = "#00000080",
+        margin = 20,
+    },
+    styles = {
+        { font = "Trebuchet MS", size = 23, bold = false, outline = 2 },
+        { font = "Gandhi Sans", size = 24, extra = "Spacing=1" },
+        "FontName=Netflix Sans,Bold=-1,Outline=1.3,Shadow=0,Blur=3",
+    },
 }
 ```
 
-- Styles use the ASS style format, so you can copy them from a subtitle file. Values are written for the default PlayRes (640x360) and get scaled to each file's PlayRes.
-- You can add `FontSize=` to a style to override `ass_font_size` for that font (some fonts are bigger than others).
-- The empty entry `""` means "use my own `sub-ass-style-overrides` from `mpv.conf`" (or no override at all). It is added automatically to the end of the list if you leave it out.
+- Without defaults, a simple list like `return { "FontName=Arial,Outline=2", { font = "Noto Sans" } }` works too.
+- Use `#RRGGBB` or `#RRGGBBAA` colors. The last two digits set opacity from `00` (transparent) to `FF` (opaque). Tables also accept `blur`, `secondary_color` and raw ASS parameters in `extra`.
+- Sizes use the 640×360 PlayRes baseline. A preset's `size` or `FontSize` overrides `ass_font_size`. The editor shows these base values before scaling. SRT doubles size, outline and shadow. Vertical margin and secondary color apply to ASS only.
+- An empty `""` means no override at all. It is added automatically to the end of the list if you leave it out.
 - For non-ASS subtitles, the same styles are converted to `sub-font`, `sub-bold`, `sub-color`, `sub-border-color`, `sub-shadow-color`, `sub-border-size`, `sub-shadow-offset` and `sub-blur`. Only entries with a `FontName` are used for them.
 
 ### Key bindings
@@ -48,6 +63,7 @@ k       script-binding mpv_customise_font/cycle_styles_forward
 K       script-binding mpv_customise_font/cycle_styles_backward
 Ctrl+k  script-binding mpv_customise_font/toggle_font_size
 Ctrl+r  script-binding mpv_customise_font/reload
+Alt+k   script-binding mpv_customise_font/edit_style
 ```
 
 ### Options

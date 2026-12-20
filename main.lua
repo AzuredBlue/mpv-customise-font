@@ -2,6 +2,8 @@ local mp = require "mp"
 local utils = require "mp.utils"
 local detection = require "detection"
 local styles = require "styles"
+local editor = require "editor"
+local preview_style
 local mpoptions = require "mp.options"
 
 local ass_subtitle = false
@@ -32,34 +34,22 @@ local options = {
 }
 
 mpoptions.read_options(options, "customise_font")
+if not styles.ass[options.ass_index] then options.ass_index = 1 end
+if not styles.srt[options.non_ass_index] then options.non_ass_index = 1 end
 
 local blacklist = {}
 for pattern in options.blacklist:gmatch("[^,;]+") do
     blacklist[#blacklist + 1] = pattern:match("^%s*(.-)%s*$"):gsub("['\"]", "")
 end
 
-local script_dir = (debug.getinfo(1).source:match("@?(.*/)") or "./")
-
-local script_opts_dir = script_dir:match("^(.-)[/\\]scripts[/\\]")
-
-if script_opts_dir then
-    script_opts_dir = utils.join_path(script_opts_dir, "script-opts")
-else
-    script_opts_dir = os.getenv("APPDATA") and
-        utils.join_path(utils.join_path(os.getenv("APPDATA"), "mpv"), "script-opts") or
-        os.getenv("HOME") and
-        utils.join_path(utils.join_path(utils.join_path(os.getenv("HOME"), ".config"), "mpv"), "script-opts") or
-        nil
-end
+local config_root = mp.get_script_directory():match("^(.-)[/\\]scripts[/\\]")
+local script_opts_dir = config_root and utils.join_path(config_root, "script-opts")
+    or mp.command_native({"expand-path", "~~/script-opts"})
 
 local function set_property_if_diff(name, value)
-    if type(value) == "boolean" then
-        value = value and "yes" or "no"
-    end
-    local current_value = mp.get_property(name)
-    if current_value ~= tostring(value) then
-        mp.set_property(name, tostring(value))
-    end
+    if type(value) == "boolean" then value = value and "yes" or "no" end
+    value = tostring(value)
+    if mp.get_property(name) ~= value then mp.set_property(name, value) end
 end
 
 local scaled_properties = { Outline = true, Shadow = true, MarginV = true }
@@ -84,11 +74,8 @@ end
 
 local function srgb_to_linear(c)
     c = c / 255.0
-    if c <= 0.03928 then
-        return c / 12.92
-    else
-        return ((c + 0.055) / 1.055) ^ 2.4
-    end
+    if c <= 0.03928 then return c / 12.92 end
+    return ((c + 0.055) / 1.055) ^ 2.4
 end
 
 -- ASS colours end in BBGGRR. Preserve nonstandard colours on alternate styles.
@@ -123,7 +110,7 @@ local function prefix_style(overrides)
 end
 
 local function apply_ass_style()
-    local style = styles.ass[options.ass_index]
+    local style = preview_style or styles.ass[options.ass_index]
     if not style then return end
 
     -- If its the "Default" style, use the user's mpv.conf style
@@ -365,26 +352,26 @@ local function detect_ass(track)
     end)
 end
 
+-- Keep mpv's colors for presets that inherit them, including cancelled previews.
+local original_colors = {}
+for _, name in ipairs({"sub-color", "sub-border-color", "sub-shadow-color"}) do
+    original_colors[name] = mp.get_property(name)
+end
+
 local function apply_non_ass_style()
-    local style = styles.non_ass[options.non_ass_index]
-    if not style then return end
-
-    -- Use the style's FontSize if it has one, otherwise the default
-    local font_size = style.font_size or options.default_font_size
+    local preset = preview_style or styles.ass[styles.srt[options.non_ass_index]]
+    if not preset then return end
+    local props = styles.to_srt(preset, options.default_font_size)
     if options.alternate_size then
-        font_size = math.floor(options.alternate_font_scale * font_size + 0.5)
+        props["sub-font-size"] = math.floor(options.alternate_font_scale * props["sub-font-size"] + 0.5)
     end
-
-    set_property_if_diff("sub-font-size", font_size)
-
-    for key, value in pairs(style) do
-        if key ~= "name" and key ~= "font_size" then
-            local mpv_property_name = "sub-" .. string.gsub(key, "_", "-")
-            set_property_if_diff(mpv_property_name, value)
-        end
-    end
-
+    for name, value in pairs(original_colors) do props[name] = props[name] or value end
+    for name, value in pairs(props) do set_property_if_diff(name, value) end
     if options.set_sub_pos then set_property_if_diff("sub-pos", 98) end
+end
+
+local function apply_style()
+    if ass_subtitle then apply_ass_style() else apply_non_ass_style() end
 end
 
 local function save_config()
@@ -396,28 +383,19 @@ local function save_config()
         alternate_size = options.alternate_size and "yes" or "no"
     }
 
-    local lines = {}
-    local handled = {}
+    local lines, handled = {}, {}
     local file = io.open(config_path, "r")
     if file then
         for line in file:lines() do
             local key = line:match("^%s*([%w_]+)%s*=")
-            if key and dynamic[key] then
-                table.insert(lines, string.format("%s=%s", key, dynamic[key]))
-                handled[key] = true
-            else
-                table.insert(lines, line)
-            end
+            if dynamic[key] then handled[key] = true end
+            lines[#lines+1] = dynamic[key] and (key .. "=" .. dynamic[key]) or line
         end
         file:close()
     end
-
     for key, value in pairs(dynamic) do
-        if not handled[key] then
-            table.insert(lines, string.format("%s=%s", key, value))
-        end
+        if not handled[key] then lines[#lines+1] = key .. "=" .. value end
     end
-
     file = io.open(config_path, "w")
     if file then
         file:write(table.concat(lines, "\n"))
@@ -426,32 +404,33 @@ local function save_config()
 end
 
 local function toggle_font_size()
+    if editor.cancel then return end
     options.alternate_size = not options.alternate_size
-    if ass_subtitle then
-        apply_ass_style()
-        mp.osd_message("ASS Font Size: " .. (options.alternate_size and "Alt" or "Normal"), 2)
-    else
-        apply_non_ass_style()
-        mp.osd_message("SRT Font Size: " .. (options.alternate_size and "Alt" or "Normal"), 2)
-    end
+    apply_style()
+    local mode = options.alternate_size and "Alt" or "Normal"
+    mp.osd_message((ass_subtitle and "ASS" or "SRT") .. " Font Size: " .. mode, 2)
+end
+
+local function current_index()
+    return ass_subtitle and options.ass_index or styles.srt[options.non_ass_index]
 end
 
 local function cycle_styles(direction)
-    if ass_subtitle then
-        options.ass_index = (options.ass_index + direction - 1) % #styles.ass + 1
-        apply_ass_style()
-        local style_str = styles.ass[options.ass_index]
-        local style_name = style_str:match("FontName=([^,]+)") or "Default"
-        mp.osd_message("ASS Style: " .. style_name .. " (" .. options.ass_index .. ")", 2)
-    else
-        options.non_ass_index = (options.non_ass_index + direction - 1) % #styles.non_ass + 1
-        apply_non_ass_style()
-        mp.osd_message("SRT Style: " .. styles.non_ass[options.non_ass_index].name, 2)
-    end
+    if editor.cancel then return end
+    local key = ass_subtitle and "ass_index" or "non_ass_index"
+    local count = ass_subtitle and #styles.ass or #styles.srt
+    if count == 0 then return end
+    options[key] = (options[key] - 1 + direction) % count + 1
+    apply_style()
+    local name = styles.ass[current_index()]:match("FontName=([^,]+)") or "Default"
+    local message = ass_subtitle and ("ASS Style: " .. name .. " (" .. options.ass_index .. ")")
+        or ("SRT Style: " .. name)
+    mp.osd_message(message, 2)
 end
 
 -- Change default font when the subtitles are changed
 mp.observe_property("current-tracks/sub", "native", function(_, value)
+    if editor.cancel then editor.cancel() end
     if existing_sub_style == nil then
         existing_sub_style = mp.get_property("sub-ass-style-overrides")
     end
@@ -472,13 +451,32 @@ end)
 mp.register_event("shutdown", save_config)
 
 local function reload()
+    if editor.cancel then return end
     package.loaded["styles"] = nil
     package.loaded["custom-styles"] = nil
-    styles = require("styles")
+    local updated = require("styles")
+    if updated.error then return mp.osd_message(updated.error, 5) end
+    styles = updated
     cycle_styles(0)
 end
 
+local function edit_style()
+    local size = options.default_font_size / 2
+    if ass_subtitle then
+        size = options.ass_font_size ~= 0 and options.ass_font_size
+            or (selected[1] and selected[1].size / scale or 24)
+    end
+    editor.open(styles, current_index(), ass_subtitle, size, function(draft, selection)
+        if selection then
+            options[ass_subtitle and "ass_index" or "non_ass_index"] = selection
+        end
+        preview_style = draft
+        apply_style()
+    end)
+end
+
 -- Key Bindings
+mp.add_key_binding("Alt+k", "edit_style", edit_style)
 mp.add_key_binding("k", "cycle_styles_forward", function() cycle_styles(1) end)
 mp.add_key_binding("K", "cycle_styles_backward", function() cycle_styles(-1) end)
 mp.add_key_binding("Ctrl+k", "toggle_font_size", toggle_font_size)
