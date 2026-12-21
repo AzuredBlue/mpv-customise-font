@@ -113,8 +113,9 @@ local function apply_ass_style()
     local style = preview_style or styles.ass[options.ass_index]
     if not style then return end
 
-    -- If its the "Default" style, use the user's mpv.conf style
-    if style == "" and existing_sub_style ~= nil then
+    -- If its the "Default" style, or no style is eligible (signs-only tracks), use the user's mpv.conf style
+    local none_eligible = options.only_modify_default_font and #selected == 0
+    if (style == "" or none_eligible) and existing_sub_style ~= nil then
         set_property_if_diff("sub-ass-style-overrides", existing_sub_style)
         return
     end

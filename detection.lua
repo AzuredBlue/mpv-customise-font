@@ -132,7 +132,8 @@ function detection.result(track, partial)
 
     local matches = {}
     for _, style in ipairs(track.styles) do
-        if style.font == best.font and math.abs(style.size - best.size) <= 1 then
+        -- Signs can share the dialogue font. Only eligible styles may be replaced.
+        if track.candidates[style.name] and style.font == best.font and math.abs(style.size - best.size) <= 1 then
             matches[#matches + 1] = style
         end
     end

@@ -94,7 +94,7 @@ The script immediately guesses the dialogue font from the most common font and s
 
 Otherwise, it samples the subtitle lines mpv has already cached, up to 64 at a time, during gaps in subtitles. It keeps checking new lines during playback until there is a clear winner: a font and size with at least 80% of the votes, from at least eight distinct start times spread over at least 100 seconds, so the lyrics of an opening can't win. Multiple layers with the same font, size and start time count once.
 
-Until then, or if the lines can't be sampled (ordered chapters, EDL, discs, backward playback, a changed `sub-speed` or `sub-fps`), the guessed font is used. Only styles matching the selected font and size are overridden.
+Until then, or if the lines can't be sampled (ordered chapters, EDL, discs, backward playback, a changed `sub-speed` or `sub-fps`), the guessed font is used. Only eligible styles matching the selected font and size are overridden. If no style is eligible, as in signs-only tracks, nothing is.
 
 ### Temporary changes to mpv settings
 
