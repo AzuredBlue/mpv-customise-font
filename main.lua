@@ -13,7 +13,7 @@ local existing_sub_style
 
 -- Ignore delayed probe messages after switching tracks.
 local track_generation = 0
-local probe_timer, probe_track, probe_start, probe_readahead
+local probe_timer, probe_observer, probe_track, probe_start, probe_readahead
 local PROBE_BATCH = 64
 local RAISED_READAHEAD = 3600
 local READAHEAD_LIMIT = 30
@@ -161,6 +161,7 @@ local function stop_probe()
     if probe_timer then
         probe_timer:kill()
         probe_timer = nil
+        mp.unobserve_property(probe_observer)
     end
     probe_track = nil
     restore_readahead()
@@ -180,12 +181,23 @@ local function select_styles(matches, source, group, start)
         source, group.font, group.size, table.concat(names, ", "), elapsed))
 end
 
+-- Empty events (no text, or only override tags) draw nothing, so they don't count as on screen
+local function visible_events(content)
+    local events = {}
+    for event in (content or ""):gmatch("[^\r\n]+") do
+        local _, _, text = detection.dialogue(event)
+        if detection.visible(text or event) then events[event] = true end
+    end
+    return events
+end
+
 -- Read cached future lines with their ASS style, without seeking.
 -- Shifting sub-delay makes a future line the "current" one for sub-text/ass-full.
 -- Everything runs as a single command list, so other scripts never see the temporary delay.
 -- The video thread can still draw a frame in between, so subtitles are hidden during the list,
--- and it only runs when nothing is on screen, so hiding them changes nothing either.
-local function probe_cached_lines(probed)
+-- and it only runs when nothing is on screen, or right after every line on screen was replaced,
+-- so no line that stays on screen can blink.
+local function probe_cached_lines(probed, replaced)
     local now = mp.get_property_number("time-pos")
     local delay = mp.get_property_number("sub-delay")
     local visibility = mp.get_property("sub-visibility")
@@ -194,18 +206,14 @@ local function probe_cached_lines(probed)
         return
     end
 
-    -- Empty events (no text, or only override tags) draw nothing, so they don't count as on screen
-    for event in (mp.get_property("sub-text/ass-full") or ""):gmatch("[^\r\n]+") do
-        local _, _, text = detection.dialogue(event)
-        if detection.visible(text or event) then
-            return
-        end
-    end
-    local sub_now = now - delay
-    local guard = 0.5 * mp.get_property_number("speed", 1)
-    for _, line in ipairs(lines) do
-        if line.start > sub_now - 0.05 and line.start < sub_now + guard then
-            return
+    if not replaced then
+        if next(visible_events(mp.get_property("sub-text/ass-full"))) then return end
+        local sub_now = now - delay
+        local guard = 0.5 * mp.get_property_number("speed", 1)
+        for _, line in ipairs(lines) do
+            if line.start > sub_now - 0.05 and line.start < sub_now + guard then
+                return
+            end
         end
     end
 
@@ -329,7 +337,7 @@ local function detect_ass(track)
     local probed_until = nil
     probe_track = parsed
     probe_start = start_time
-    probe_timer = mp.add_periodic_timer(0.25, function()
+    local function probe(replaced)
         if mp.get_time() - start_time > READAHEAD_LIMIT then
             restore_readahead()
         end
@@ -343,14 +351,28 @@ local function detect_ass(track)
         end
 
         probed_until = nil
-        if probe_cached_lines(probed) then
+        if probe_cached_lines(probed, replaced) then
             probed_until = cache_end
             if complete then
                 if options.debug then print("No clear dialogue winner, keeping the heuristic guess") end
                 stop_probe()
             end
         end
-    end)
+    end
+    probe_timer = mp.add_periodic_timer(0.25, function() probe(false) end)
+
+    -- Back-to-back lines can leave no gap for minutes, so also probe when one replaces another
+    local on_screen
+    probe_observer = function(_, content)
+        local previous = on_screen
+        on_screen = visible_events(content)
+        if not previous then return end -- Initial value, not a change
+        for event in pairs(on_screen) do
+            if previous[event] then return end
+        end
+        probe(true)
+    end
+    mp.observe_property("sub-text/ass-full", "string", probe_observer)
 end
 
 -- Keep mpv's colors for presets that inherit them, including cancelled previews.

@@ -92,7 +92,7 @@ to multiply the overrides values. If the video isn't 16:9, `LayoutResX`/`LayoutR
 
 The script immediately guesses the dialogue font from the most common font and size among eligible styles, ignoring blacklisted and small styles. If several combinations remain, it checks actual dialogue usage. For local external `.ass` files up to 4 MiB, it reads the whole file directly.
 
-Otherwise, it samples the subtitle lines mpv has already cached, up to 64 at a time, during gaps in subtitles. It keeps checking new lines during playback until there is a clear winner: a font and size with at least 80% of the votes, from at least eight distinct start times spread over at least 100 seconds, so the lyrics of an opening can't win. Multiple layers with the same font, size and start time count once.
+Otherwise, it samples the subtitle lines mpv has already cached, up to 64 at a time, during gaps in subtitles or when one line replaces another. It keeps checking new lines during playback until there is a clear winner: a font and size with at least 80% of the votes, from at least eight distinct start times spread over at least 100 seconds, so the lyrics of an opening can't win. Multiple layers with the same font, size and start time count once.
 
 Until then, or if the lines can't be sampled (ordered chapters, EDL, discs, backward playback, a changed `sub-speed` or `sub-fps`), the guessed font is used. Only eligible styles matching the selected font and size are overridden. If no style is eligible, as in signs-only tracks, nothing is.
 
@@ -101,4 +101,4 @@ Until then, or if the lines can't be sampled (ordered chapters, EDL, discs, back
 To find the dialogue font, the script briefly changes some settings of the running player. It never edits `mpv.conf`.
 
 - `demuxer-readahead-secs` is raised so mpv loads more subtitle lines. This uses more memory, up to your own `demuxer-max-bytes` (150 MiB by default), and reads more of the file at the start. It is restored once the font is found, after 30 seconds at most, unless you changed it yourself in the meantime. It is not touched with `cache=yes`, for external subtitles or with `raise_readahead=no`.
-- `sub-delay` and `sub-visibility` are changed for about a millisecond while no subtitle is on screen, and restored right away.
+- `sub-delay` and `sub-visibility` are changed for a few milliseconds while no subtitle is on screen or when one line replaces another, and restored right away.
