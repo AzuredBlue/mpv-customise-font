@@ -125,8 +125,8 @@ end
 function detection.result(track, partial)
     local best = track.leader
     if not best then return end
-    -- A cache sample needs a strong majority spread beyond a typical opening.
-    if partial and (best.votes < 8 or best.votes < 0.8 * track.total or best.last - best.first < 100) then
+    -- A sample needs a strong majority spread beyond a typical opening.
+    if partial and (best.votes < 16 or best.votes < 0.8 * track.total or best.last - best.first < 100) then
         return
     end
 

@@ -13,7 +13,7 @@ cd ~/.config/mpv/scripts
 git clone https://github.com/AzuredBlue/mpv-customise-font.git
 ```
 
-No other programs are needed. mpv 0.42 or newer is recommended, as older versions can only check the actual dialogue of local `.ass` files (see [How it works](#how-it-works)).
+No other programs are needed. mpv 0.42 or newer is recommended, as older versions can only check the actual dialogue of local `.mkv` and `.ass` files (see [How it works](#how-it-works)).
 
 ## Usage
 
@@ -75,7 +75,7 @@ Options can be set in `script-opts/customise_font.conf`. This file is also creat
 | `debug` | `no` | Print which fonts and styles are detected and replaced. |
 | `set_sub_pos` | `yes` | Raise the subtitles slightly by setting `sub-pos=98`. |
 | `only_modify_default_font` | `yes` | Only override the styles used for dialogue, leaving signs, songs, etc. untouched. If `no`, every style is overridden. |
-| `raise_readahead` | `yes` | Without `cache=yes`, raise `demuxer-readahead-secs` (up to `demuxer-max-bytes`) so the dialogue font can be found sooner from the cached subtitle lines. It is restored once the font is found, after 30 seconds at most. If `no`, finding the font can take a few minutes of playback. See [Temporary changes](#temporary-changes-to-mpv-settings). |
+| `raise_readahead` | `yes` | If the font can't be found through the file's index, and without `cache=yes`, raise `demuxer-readahead-secs` (up to `demuxer-max-bytes`) so the dialogue font can be found sooner from the cached subtitle lines. It is restored once the font is found, after 30 seconds at most. If `no`, finding the font can take a few minutes of playback. See [Temporary changes](#temporary-changes-to-mpv-settings). |
 | `ass_font_size` | `0` | ASS font size (at 640x360, scaled by PlayRes). `0` keeps the subtitle's own size unless the style sets `FontSize`. Around `26` works well. |
 | `conserve_style_color` | `yes` | When the dialogue styles use several outline colours (e.g. a different colour per character), keep the original colours instead of replacing them. |
 | `default_font_size` | `44` | Font size for non-ASS subtitles. |
@@ -92,13 +92,15 @@ to multiply the overrides values. If the video isn't 16:9, `LayoutResX`/`LayoutR
 
 The script immediately guesses the dialogue font from the most common font and size among eligible styles, ignoring blacklisted and small styles. If several combinations remain, it checks actual dialogue usage. For local external `.ass` files up to 4 MiB, it reads the whole file directly.
 
-Otherwise, it samples the subtitle lines mpv has already cached, up to 64 at a time, during gaps in subtitles or when one line replaces another. It keeps checking new lines during playback until there is a clear winner: a font and size with at least 80% of the votes, from at least eight distinct start times spread over at least 100 seconds, so the lyrics of an opening can't win. Multiple layers with the same font, size and start time count once.
+For local Matroska files (`.mkv`, `.mks`), it uses the file's own index, which has the position of every subtitle line. It reads a few lines spread over the whole file, usually 16 to 20, until there is a clear winner. This normally takes about a tenth of a second and needs no change to mpv's settings. If the first 32 lines have no dialogue at all, the track only has signs and the guess is kept.
+
+Otherwise (streams, other formats, files without a subtitle index or drives that take more than half a second), it samples the subtitle lines mpv has already cached, up to 64 at a time, during gaps in subtitles or when one line replaces another. It keeps checking new lines during playback until there is a clear winner. In both cases, that is a font and size with at least 80% of the votes, from at least 16 distinct start times spread over at least 100 seconds, so the lyrics of an opening can't win. Multiple layers with the same font, size and start time count once.
 
 Until then, or if the lines can't be sampled (ordered chapters, EDL, discs, backward playback, a changed `sub-speed` or `sub-fps`), the guessed font is used. Only eligible styles matching the selected font and size are overridden. If no style is eligible, as in signs-only tracks, nothing is.
 
 ### Temporary changes to mpv settings
 
-To find the dialogue font, the script briefly changes some settings of the running player. It never edits `mpv.conf`.
+If the dialogue font can't be found through the index of a local file, the script briefly changes some settings of the running player. It never edits `mpv.conf`.
 
 - `demuxer-readahead-secs` is raised so mpv loads more subtitle lines. This uses more memory, up to your own `demuxer-max-bytes` (150 MiB by default), and reads more of the file at the start. It is restored once the font is found, after 30 seconds at most, unless you changed it yourself in the meantime. It is not touched with `cache=yes`, for external subtitles or with `raise_readahead=no`.
 - `sub-delay` and `sub-visibility` are changed for a few milliseconds while no subtitle is on screen or when one line replaces another, and restored right away.

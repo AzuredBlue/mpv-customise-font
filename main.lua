@@ -1,6 +1,7 @@
 local mp = require "mp"
 local utils = require "mp.utils"
 local detection = require "detection"
+local matroska = require "matroska"
 local styles = require "styles"
 local editor = require "editor"
 local preview_style
@@ -17,6 +18,8 @@ local probe_timer, probe_observer, probe_track, probe_start, probe_readahead
 local PROBE_BATCH = 64
 local RAISED_READAHEAD = 3600
 local READAHEAD_LIMIT = 30
+local INDEX_LIMIT = 0.5
+local SIGNS_ONLY = 32
 
 local options = {
     debug = false,
@@ -191,6 +194,19 @@ local function visible_events(content)
     return events
 end
 
+local function probe_candidates(lines, probed)
+    local duration = mp.get_property_number("duration") or math.huge
+    local candidates = {}
+    for _, line in ipairs(lines) do
+        local length = (line["end"] or line.start) - line.start
+        -- Skip very short or long lines and the ending
+        if length >= 0.4 and length <= 9 and line.start < duration * 0.9 and not probed[line.start] then
+            table.insert(candidates, line)
+        end
+    end
+    return candidates
+end
+
 -- Read cached future lines with their ASS style, without seeking.
 -- Shifting sub-delay makes a future line the "current" one for sub-text/ass-full.
 -- Everything runs as a single command list, so other scripts never see the temporary delay.
@@ -217,15 +233,7 @@ local function probe_cached_lines(probed, replaced)
         end
     end
 
-    local duration = mp.get_property_number("duration") or math.huge
-    local candidates = {}
-    for _, line in ipairs(lines) do
-        local length = (line["end"] or line.start) - line.start
-        -- Skip very short or long lines and the ending
-        if length >= 0.4 and length <= 9 and line.start < duration * 0.9 and not probed[line.start] then
-            table.insert(candidates, line)
-        end
-    end
+    local candidates = probe_candidates(lines, probed)
 
     -- Lines probed on earlier ticks are skipped, so each tick only reads newly cached lines
     local count = math.min(PROBE_BATCH, #candidates)
@@ -279,6 +287,48 @@ local function read_external_ass(path)
     if content and #content <= limit then return content end
 end
 
+-- Read a few lines through the index of a local Matroska file, without waiting for mpv to cache them.
+-- Returns true if there is nothing left to probe.
+local function read_indexed_lines(track, parsed, start)
+    local path = track.external and track["external-filename"] or mp.get_property("path")
+    local number = track["src-id"]
+    local info = path and number and utils.file_info(path)
+    if not info or not info.is_file then return end
+    local indexed = matroska.open(path, number)
+    if not indexed then return end
+
+    -- Layered signs share their start time and dialogue rarely does, so read unshared lines first
+    local starts, single, shared = {}, {}, {}
+    for _, line in ipairs(indexed.lines) do starts[line.start] = (starts[line.start] or 0) + 1 end
+    for _, line in ipairs(probe_candidates(indexed.lines, {})) do
+        table.insert(starts[line.start] == 1 and single or shared, line)
+    end
+
+    local position, count, matches, group = 0, 0, nil, nil
+    -- Reading competes with mpv for the drive and blocks the script, so leave slow ones to the normal probe
+    while not matches and #single + #shared > 0 and mp.get_time() - start < INDEX_LIMIT do
+        local lines = #single > 0 and single or shared
+        -- Golden ratio steps keep the lines spread over the whole file, however many are read
+        position = (position + 0.618034) % 1
+        local line = table.remove(lines, math.floor(position * #lines) + 1)
+        detection.add_lines(parsed, matroska.read(indexed, line) or "")
+        matches, group = detection.result(parsed, true)
+        count = count + 1
+        -- Tracks with dialogue show some in this many lines, so the rest must be signs
+        if count == SIGNS_ONLY and parsed.total == 0 then single, shared = {}, {} end
+    end
+    indexed.file:close()
+
+    if matches then
+        select_styles(matches, "Indexed subtitles", group, start)
+        apply_ass_style()
+    elseif #single + #shared == 0 then
+        if options.debug then print("No clear dialogue winner, keeping the heuristic guess") end
+        return true
+    end
+    return matches
+end
+
 local function detect_ass(track)
     local header = mp.get_property("sub-ass-extradata") or ""
     selected = {}
@@ -311,6 +361,8 @@ local function detect_ass(track)
             end
         end
     end
+
+    if read_indexed_lines(track, parsed, start_time) then return end
 
     -- Probing segmented files (ordered chapters, EDL, discs) would switch the subtitle segment for good
     local demuxer = mp.get_property("current-demuxer")
