@@ -92,7 +92,7 @@ to multiply the overrides values. If the video isn't 16:9, `LayoutResX`/`LayoutR
 
 The script immediately guesses the dialogue font from the most common font and size among eligible styles, ignoring blacklisted and small styles. If several combinations remain, it checks actual dialogue usage. For local external `.ass` files up to 4 MiB, it reads the whole file directly.
 
-For local Matroska files (`.mkv`, `.mks`), it uses the file's own index, which has the position of every subtitle line. It reads a few lines spread over the whole file, usually 16 to 20, until there is a clear winner. This normally takes about a tenth of a second and needs no change to mpv's settings. If the first 32 lines have no dialogue at all, the track only has signs and the guess is kept.
+For local Matroska files (`.mkv`, `.mks`), it uses the file's own index, which has the position of every subtitle line. It reads a few lines spread over the whole file, usually 16 to 20, until there is a clear winner. This usually takes less than half a second, even on a hard drive, and needs no change to mpv's settings. If the first 32 lines have no dialogue at all, the track only has signs and the guess is kept.
 
 Otherwise (streams, other formats, files without a subtitle index or drives that take more than half a second), it samples the subtitle lines mpv has already cached, up to 64 at a time, during gaps in subtitles or when one line replaces another. It keeps checking new lines during playback until there is a clear winner. In both cases, that is a font and size with at least 80% of the votes, from at least 16 distinct start times spread over at least 100 seconds, so the lyrics of an opening can't win. Multiple layers with the same font, size and start time count once.
 

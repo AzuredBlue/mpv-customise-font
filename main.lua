@@ -184,6 +184,19 @@ local function select_styles(matches, source, group, start)
         source, group.font, group.size, table.concat(names, ", "), elapsed))
 end
 
+-- Replace the guess once the checked dialogue has a clear winner. Returns true if it does.
+local function select_winner(track, source, start, partial)
+    local matches, group = detection.result(track, partial)
+    if not matches then return false end
+    select_styles(matches, source, group, start)
+    apply_ass_style()
+    return true
+end
+
+local function report_no_winner()
+    if options.debug then print("No clear dialogue winner, keeping the heuristic guess") end
+end
+
 -- Empty events (no text, or only override tags) draw nothing, so they don't count as on screen
 local function visible_events(content)
     local events = {}
@@ -265,105 +278,12 @@ end)
 
 mp.register_script_message("probe-done", function(generation)
     if tonumber(generation) ~= track_generation or not probe_track then return end
-    local matches, group = detection.result(probe_track, true)
-    if matches then
-        select_styles(matches, "Cached subtitles", group, probe_start)
-        stop_probe()
-        apply_ass_style()
-    end
+    if select_winner(probe_track, "Cached subtitles", probe_start, true) then stop_probe() end
 end)
 
--- Bound synchronous reads on the script thread. Larger files use the normal probe.
-local function read_external_ass(path)
-    if not path or not path:lower():match("%.ass$") then return end
-    local limit = 4 * 1024 * 1024
-    local info = utils.file_info(path)
-    if not info or not info.is_file or info.size > limit then return end
-
-    local file = io.open(path, "rb")
-    if not file then return end
-    local content = file:read(limit + 1)
-    file:close()
-    if content and #content <= limit then return content end
-end
-
--- Read a few lines through the index of a local Matroska file, without waiting for mpv to cache them.
--- Returns true if there is nothing left to probe.
-local function read_indexed_lines(track, parsed, start)
-    local path = track.external and track["external-filename"] or mp.get_property("path")
-    local number = track["src-id"]
-    local info = path and number and utils.file_info(path)
-    if not info or not info.is_file then return end
-    local indexed = matroska.open(path, number)
-    if not indexed then return end
-
-    -- Layered signs share their start time and dialogue rarely does, so read unshared lines first
-    local starts, single, shared = {}, {}, {}
-    for _, line in ipairs(indexed.lines) do starts[line.start] = (starts[line.start] or 0) + 1 end
-    for _, line in ipairs(probe_candidates(indexed.lines, {})) do
-        table.insert(starts[line.start] == 1 and single or shared, line)
-    end
-
-    local position, count, matches, group = 0, 0, nil, nil
-    -- Reading competes with mpv for the drive and blocks the script, so leave slow ones to the normal probe
-    while not matches and #single + #shared > 0 and mp.get_time() - start < INDEX_LIMIT do
-        local lines = #single > 0 and single or shared
-        -- Golden ratio steps keep the lines spread over the whole file, however many are read
-        position = (position + 0.618034) % 1
-        local line = table.remove(lines, math.floor(position * #lines) + 1)
-        detection.add_lines(parsed, matroska.read(indexed, line) or "")
-        matches, group = detection.result(parsed, true)
-        count = count + 1
-        -- Tracks with dialogue show some in this many lines, so the rest must be signs
-        if count == SIGNS_ONLY and parsed.total == 0 then single, shared = {}, {} end
-    end
-    indexed.file:close()
-
-    if matches then
-        select_styles(matches, "Indexed subtitles", group, start)
-        apply_ass_style()
-    elseif #single + #shared == 0 then
-        if options.debug then print("No clear dialogue winner, keeping the heuristic guess") end
-        return true
-    end
-    return matches
-end
-
-local function detect_ass(track)
-    local header = mp.get_property("sub-ass-extradata") or ""
-    selected = {}
-    if not options.only_modify_default_font then
-        scale = detection.scale(header)
-        return apply_ass_style()
-    end
-
-    local parsed = detection.parse(header, blacklist, options.debug and print)
-    scale = parsed.scale
-    if parsed.guess[1] then
-        select_styles(parsed.guess, "Heuristic", parsed.guess[1])
-    elseif options.debug then
-        print("No key was chosen!")
-    end
-    apply_ass_style()
-    if parsed.combinations <= 1 then return end
-
-    local start_time = mp.get_time()
-    local external = track.external
-    if external then
-        local content = read_external_ass(track["external-filename"])
-        if content then
-            detection.add_lines(parsed, content)
-            local matches, group = detection.result(parsed, false)
-            if matches then
-                select_styles(matches, "External ASS", group, start_time)
-                apply_ass_style()
-                return
-            end
-        end
-    end
-
-    if read_indexed_lines(track, parsed, start_time) then return end
-
+-- Fallback for everything the other routes can't read or finish in time: streams, files without
+-- a subtitle index, slow drives and large external files.
+local function start_cache_probe(parsed, external, start_time)
     -- Probing segmented files (ordered chapters, EDL, discs) would switch the subtitle segment for good
     local demuxer = mp.get_property("current-demuxer")
     if demuxer == "timeline" or demuxer == "disc"
@@ -406,7 +326,7 @@ local function detect_ass(track)
         if probe_cached_lines(probed, replaced) then
             probed_until = cache_end
             if complete then
-                if options.debug then print("No clear dialogue winner, keeping the heuristic guess") end
+                report_no_winner()
                 stop_probe()
             end
         end
@@ -425,6 +345,88 @@ local function detect_ass(track)
         probe(true)
     end
     mp.observe_property("sub-text/ass-full", "string", probe_observer)
+end
+
+-- Bound synchronous reads on the script thread. Larger files use the cached lines.
+local function read_external_ass(path)
+    if not path or not path:lower():match("%.ass$") then return end
+    local limit = 4 * 1024 * 1024
+    local info = utils.file_info(path)
+    if not info or not info.is_file or info.size > limit then return end
+
+    local file = io.open(path, "rb")
+    if not file then return end
+    local content = file:read(limit + 1)
+    file:close()
+    if content and #content <= limit then return content end
+end
+
+-- Read a few lines through the index of a local Matroska file, without waiting for mpv to cache them.
+-- Returns true if there is nothing left to probe.
+local function read_indexed_lines(track, parsed, start)
+    local path = track.external and track["external-filename"] or mp.get_property("path")
+    local number = track["src-id"]
+    local info = path and number and utils.file_info(path)
+    if not info or not info.is_file then return end
+    local indexed = matroska.open(path, number)
+    if not indexed then return end
+
+    -- Layered signs share their start time and dialogue rarely does, so read unshared lines first
+    local starts, single, shared = {}, {}, {}
+    for _, line in ipairs(indexed.lines) do starts[line.start] = (starts[line.start] or 0) + 1 end
+    for _, line in ipairs(probe_candidates(indexed.lines, {})) do
+        table.insert(starts[line.start] == 1 and single or shared, line)
+    end
+
+    local position, count, found = 0, 0, false
+    -- Reading competes with mpv for the drive and blocks the script, so leave slow ones to the cached lines
+    while not found and #single + #shared > 0 and mp.get_time() - start < INDEX_LIMIT do
+        local lines = #single > 0 and single or shared
+        -- Golden ratio steps keep the lines spread over the whole file, however many are read
+        position = (position + 0.618034) % 1
+        local line = table.remove(lines, math.floor(position * #lines) + 1)
+        detection.add_lines(parsed, matroska.read(indexed, line) or "")
+        found = select_winner(parsed, "Indexed subtitles", start, true)
+        count = count + 1
+        -- Tracks with dialogue show some in this many lines, so the rest must be signs
+        if count == SIGNS_ONLY and parsed.total == 0 then single, shared = {}, {} end
+    end
+    indexed.file:close()
+
+    if found then return true end
+    if #single + #shared == 0 then
+        report_no_winner()
+        return true
+    end
+end
+
+local function detect_ass(track)
+    local header = mp.get_property("sub-ass-extradata") or ""
+    selected = {}
+    if not options.only_modify_default_font then
+        scale = detection.scale(header)
+        return apply_ass_style()
+    end
+
+    local parsed = detection.parse(header, blacklist, options.debug and print)
+    scale = parsed.scale
+    if parsed.guess[1] then
+        select_styles(parsed.guess, "Heuristic", parsed.guess[1])
+    elseif options.debug then
+        print("No key was chosen!")
+    end
+    apply_ass_style()
+    if parsed.combinations <= 1 then return end
+
+    local start_time = mp.get_time()
+    local content = track.external and read_external_ass(track["external-filename"])
+    if content then
+        detection.add_lines(parsed, content)
+        if select_winner(parsed, "External ASS", start_time, false) then return end
+    end
+
+    if read_indexed_lines(track, parsed, start_time) then return end
+    start_cache_probe(parsed, track.external, start_time)
 end
 
 -- Keep mpv's colors for presets that inherit them, including cancelled previews.
