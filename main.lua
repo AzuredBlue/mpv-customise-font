@@ -12,7 +12,7 @@ local selected = {}
 local scale = 1
 local existing_sub_style
 
-local observer
+local observer, expected_overrides
 local INDEX_LIMIT = 0.5
 
 local options = {
@@ -167,7 +167,7 @@ end
 -- Observe actual events without changing the player's timing, visibility or cache.
 local function watch_dialogue(parsed, current)
     local changes = 0
-    local overrides = mp.get_property("sub-ass-style-overrides")
+    expected_overrides = mp.get_property("sub-ass-style-overrides")
     local function update(_, content)
         if observer ~= update or not content or content == "" then return end
         changes = changes + 1
@@ -175,7 +175,7 @@ local function watch_dialogue(parsed, current)
         local matches = detection.result(parsed)
         if matches or parsed.total >= 64 or changes >= 256 then
             stop_probe()
-            if matches and current() and mp.get_property("sub-ass-style-overrides") == overrides then
+            if matches and current() and mp.get_property("sub-ass-style-overrides") == expected_overrides then
                 select_styles(matches, "Playback")
                 apply_ass_style(true)
             end
@@ -289,6 +289,8 @@ end
 
 local function apply_style()
     if ass_subtitle then apply_ass_style() else apply_non_ass_style() end
+    -- Preset and editor changes still allow a pending dialogue correction.
+    if observer then expected_overrides = mp.get_property("sub-ass-style-overrides") end
 end
 
 local function save_config()

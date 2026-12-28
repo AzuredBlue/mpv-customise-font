@@ -153,8 +153,8 @@ function detection.parse(header, blacklist, debug_log)
     if primary == 1 and best.named and best.size >= minimum then
         track.guess = matches(best)
     elseif fallback then
-        track.fallback = matches(fallback)
-        if not track.fallback[1] then track.fallback = { fallback.styles[1] } end
+        -- Before any votes, the main style may be the only one without a known role.
+        track.fallback = fallback.styles
     elseif primary == 1 and #best.styles == 1 and not best.named and count == 1 then
         track.fallback = best.styles
     end
