@@ -235,9 +235,12 @@ local function detect_ass(track)
 
     local parsed = detection.parse(header, blacklist, options.debug and print)
     if not next(parsed.candidates) then return apply_ass_style() end
-    if parsed.guess[1] and not track.external then
-        select_styles(parsed.guess, "Styles")
-        return apply_ass_style()
+    -- A single blocking read can outlast the index budget.
+    local provisional = parsed.fallback and not track.external
+    if not track.external and (parsed.guess[1] or parsed.fallback) then
+        select_styles(parsed.fallback or parsed.guess, "Styles")
+        apply_ass_style()
+        if not provisional then return end
     end
 
     local media = mp.get_property("path")
@@ -262,10 +265,12 @@ local function detect_ass(track)
     if not current() or mp.get_property("sub-ass-style-overrides") ~= overrides then return end
     if matches then
         select_styles(matches, "Subtitle events")
-    elseif not empty then
+    elseif empty then
+        selected = {}
+    elseif not provisional then
         select_styles(parsed.fallback or parsed.guess, "Styles")
     end
-    apply_ass_style(mp.get_property("sub-pos") ~= position)
+    apply_ass_style(provisional or mp.get_property("sub-pos") ~= position)
     if not matches and not empty then watch_dialogue(parsed, current) end
 end
 

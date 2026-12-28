@@ -132,7 +132,7 @@ function detection.parse(header, blacklist, debug_log)
             group.styles[#group.styles + 1] = style
             if debug_log then debug_log(style.name, style.font, style.size) end
             if style.role == "main" then group.named = true end
-            -- Rank ambiguous headers only for use when event sampling cannot decide.
+            -- Rank ambiguous headers for a provisional guess.
             -- Arial Default is often an unused template.
             if group.size >= minimum then
                 local rank = preferred[name] and 2 or group.named and 1 or 0
@@ -149,7 +149,7 @@ function detection.parse(header, blacklist, debug_log)
         end
     end
     -- A second family can be a completely unused template, even if named Default.
-    -- Do not briefly apply it while checking the actual events.
+    -- Only an unambiguous guess can skip event sampling.
     if primary == 1 and best.named and best.size >= minimum then
         track.guess = matches(best)
     elseif fallback then
