@@ -12,7 +12,7 @@ local selected = {}
 local scale = 1
 local existing_sub_style
 
-local observer, expected_overrides
+local observer, expected_overrides, detect_start
 local INDEX_LIMIT = 0.5
 
 local options = {
@@ -159,8 +159,8 @@ local function select_styles(matches, source)
     if options.debug and matches[1] then
         local names = {}
         for i, style in ipairs(matches) do names[i] = style.name end
-        print(string.format("%s chose %s (%s) for [%s]", source, matches[1].font, matches[1].size,
-            table.concat(names, ", ")))
+        print(string.format("%s chose %s (%s) for [%s] in %.1f ms", source, matches[1].font, matches[1].size,
+            table.concat(names, ", "), (mp.get_time() - detect_start) * 1000))
     end
 end
 
@@ -228,6 +228,7 @@ local function read_index(path, number, parsed)
 end
 
 local function detect_ass(track)
+    detect_start = mp.get_time()
     local header = mp.get_property("sub-ass-extradata") or ""
     selected = {}
     scale = detection.scale(header)
