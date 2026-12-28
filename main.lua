@@ -13,7 +13,7 @@ local scale = 1
 local existing_sub_style
 
 local observer
-local INDEX_LIMIT = 0.18
+local INDEX_LIMIT = 0.5
 
 local options = {
     debug = false,
@@ -205,6 +205,7 @@ local function read_index(path, number, parsed)
 
     local lines, matches, read = indexed.lines, nil, 0
     local count = math.min(24, #lines)
+    local empty_limit = math.min(count, 12)
     -- Take one line from each quarter in file order before filling the gaps.
     local stride = math.ceil(count / 4)
     for i = 0, stride * 4 - 1 do
@@ -216,14 +217,14 @@ local function read_index(path, number, parsed)
             if name then
                 read = read + 1
                 detection.add(parsed, line.start, name, text)
-                if read == 12 and parsed.total == 0 then break end
+                if read == empty_limit and parsed.total == 0 then break end
                 matches = detection.result(parsed)
                 if matches then break end
             end
         end
     end
     indexed.file:close()
-    return matches, read == count and parsed.total == 0
+    return matches, read == empty_limit and parsed.total == 0
 end
 
 local function detect_ass(track)
@@ -262,10 +263,10 @@ local function detect_ass(track)
     if matches then
         select_styles(matches, "Subtitle events")
     elseif not empty then
-        select_styles(parsed.total == 0 and parsed.sole or parsed.guess, "Styles")
+        select_styles(parsed.fallback or parsed.guess, "Styles")
     end
     apply_ass_style(mp.get_property("sub-pos") ~= position)
-    if not matches and not empty and #selected == 0 then watch_dialogue(parsed, current) end
+    if not matches and not empty then watch_dialogue(parsed, current) end
 end
 
 -- Keep mpv's colors for presets that inherit them, including cancelled previews.

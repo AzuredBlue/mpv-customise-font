@@ -115,7 +115,8 @@ end
 function detection.parse(header, blacklist, debug_log)
     local track = { candidates = {}, total = 0, guess = {} }
     local groups, primary, count = {}, 0, 0
-    local best
+    local best, fallback
+    local minimum = 18 * detection.scale(header)
     for _, style in ipairs(parse_styles(header)) do
         local name = style.name:lower()
         if not style.conflict and not blacklisted(name, blacklist) then
@@ -131,6 +132,16 @@ function detection.parse(header, blacklist, debug_log)
             group.styles[#group.styles + 1] = style
             if debug_log then debug_log(style.name, style.font, style.size) end
             if style.role == "main" then group.named = true end
+            -- Rank ambiguous headers only for use when event sampling cannot decide.
+            -- Arial Default is often an unused template.
+            if group.size >= minimum then
+                local rank = preferred[name] and 2 or group.named and 1 or 0
+                group.rank = style.font:lower() == "arial" and 0 or math.max(group.rank or 0, rank)
+                if not fallback or group.rank > fallback.rank
+                    or (group.rank == fallback.rank and #group.styles > #fallback.styles) then
+                    fallback = group
+                end
+            end
             if style.role ~= "alternate" and not group.primary then
                 group.primary = true
                 primary, best = primary + 1, group
@@ -139,12 +150,13 @@ function detection.parse(header, blacklist, debug_log)
     end
     -- A second family can be a completely unused template, even if named Default.
     -- Do not briefly apply it while checking the actual events.
-    if primary == 1 and best.named and best.size >= 18 * detection.scale(header) then
+    if primary == 1 and best.named and best.size >= minimum then
         track.guess = matches(best)
-    end
-    -- A single unnamed style is a last resort for files without usable cues.
-    if primary == 1 and #best.styles == 1 and not best.named and count == 1 then
-        track.sole = best.styles
+    elseif fallback then
+        track.fallback = matches(fallback)
+        if not track.fallback[1] then track.fallback = { fallback.styles[1] } end
+    elseif primary == 1 and #best.styles == 1 and not best.named and count == 1 then
+        track.fallback = best.styles
     end
     return track
 end
