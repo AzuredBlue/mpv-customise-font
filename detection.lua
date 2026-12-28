@@ -1,47 +1,81 @@
--- ASS detection is independent of mpv. Each track owns its styles and votes.
+-- Each track owns its styles and votes. No player or file access here.
 local detection = {}
 local preferred = { default = true, main = true, dialogue = true, dialog = true }
+local excluded = {
+    op = true, ed = true, os = true, opening = true, ending = true, credits = true,
+    karaoke = true, kfx = true, lyrics = true, eyecatch = true, logo = true,
+    caption = true, captions = true, furigana = true, note = true, notes = true, typesetting = true,
+    openg = true, edeng = true, romaji = true,
+    cart = true, titulo = true, ruby = true, ts = true, typeset = true,
+}
 
-local function blacklisted(name, patterns)
-    if name:find("OP") or name:find("ED") then return true end
-    local lower = name:lower()
-    for _, pattern in ipairs(patterns) do
-        if lower:find(pattern) then return true end
-    end
-    return false
+local function trim(value)
+    return value:match("^%s*(.-)%s*$")
 end
 
-local function parse_styles(header)
-    local ordered, by_name = {}, {}
-    for line in header:gmatch("Style:([^\r\n]+)") do
-        local fields = {}
-        for field in line:gmatch("[^,]+") do
-            fields[#fields + 1] = field:match("^%s*(.-)%s*$")
-            if #fields == 7 then break end
+function detection.signs_only(track)
+    local title = (track.title or ""):lower()
+    if title:find("dialog") or title:find("%f[%a]full%f[%A]") then return false end
+    return track.forced or title:find("%f[%a]signs?%f[%A]") or title:find("%f[%a]songs?%f[%A]")
+        or title:find("%f[%a]forced%f[%A]") or title:find("%f[%a]s%s*&%s*s%f[%A]")
+end
+
+local function blacklisted(name, patterns)
+    if patterns then
+        for _, pattern in ipairs(patterns) do
+            if name:find(pattern) then return true end
         end
-        if #fields == 7 then
-            local name = fields[1]
-            local style = by_name[name]
-            if not style then
-                style = { name = name }
-                by_name[name] = style
-                ordered[#ordered + 1] = style
+        return false
+    end
+    for word in name:gmatch("%a+") do
+        if excluded[word] or word:find("^sign") or word:find("signs$") or word:find("^song") or word:find("^title") then return true end
+    end
+    return name:find("^tl[ _%-]*note")
+end
+
+local function format(line)
+    local fields = {}
+    for key in line:lower():gmatch("[^,]+") do fields[#fields + 1] = trim(key) end
+    return fields
+end
+
+local standard = format("Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,"
+    .. "Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment")
+
+local function parse_styles(header)
+    local ordered, by_name, fields = {}, {}, standard
+    for line in header:gmatch("[^\r\n]+") do
+        if line:match("^%s*%[Events%]") then break end
+        local spec = line:match("^%s*Format:%s*(.+)")
+        if spec then fields = format(spec) end
+        local body = line:match("^%s*Style:%s*(.+)")
+        if body then
+            local style, i = {}, 1
+            for value in (body .. ","):gmatch("([^,]*),") do
+                local key = fields[i]
+                if not key then break end
+                if key == "name" or key == "fontname" or key == "fontsize" or key == "italic"
+                    or key:find("colour", 1, true) then
+                    style[key] = trim(value)
+                end
+                i = i + 1
             end
-            style.font, style.size = fields[2], tonumber(fields[3]) or 0
-            style.primarycolour, style.secondarycolour = fields[4], fields[5]
-            style.outlinecolour, style.backcolour = fields[6], fields[7]
+            local name = style.name
+            style.font, style.size = style.fontname, tonumber(style.fontsize)
+            if name and name ~= "" and style.font and style.font ~= "" and style.size and style.size > 0 then
+                -- libass applies overrides case-insensitively. Conflicting definitions cannot be isolated.
+                local lower = name:lower()
+                local previous = by_name[lower]
+                if not previous then
+                    by_name[lower] = style
+                    ordered[#ordered + 1] = style
+                elseif previous.font ~= style.font or previous.size ~= style.size then
+                    previous.conflict = true
+                end
+            end
         end
     end
     return ordered
-end
-
--- Prefer exact dialogue names, then frequency, then file order. A partial
--- "default" breaks frequency ties only when no exact name qualified.
-local function better(group, best)
-    if not best then return true end
-    if group.named ~= best.named then return group.named > best.named end
-    if #group.styles ~= #best.styles then return #group.styles > #best.styles end
-    return group.named == 0 and group.default and not best.default
 end
 
 function detection.scale(header)
@@ -50,94 +84,134 @@ function detection.scale(header)
     return math.max(width / 640, height / 360)
 end
 
-function detection.parse(header, blacklist, debug_log)
-    local scale = detection.scale(header)
-    local minimum = math.floor(18 * scale + 0.5)
-    local track = { scale = scale, styles = parse_styles(header), candidates = {}, total = 0 }
-    local groups, ordered = {}, {}
+-- Alternate dialogue often has a separate size. It should not compete with
+-- the main style for the initial guess, or bring in unrelated styles by size.
+local function role(name)
+    if preferred[name] then return "main" end
+    if name:find("italic") or name:find("flashback") or name:find("overlap")
+        or name:find("narrat") or name:find("internal") or name:find("%f[%a]alt")
+        or name:find("top$") or name:find("thought") or name:find("think") or name:find("^second")
+        or name:find("^character") or name:find("%adefault$") then
+        return "alternate"
+    end
+    for word in name:gmatch("%a+") do
+        if preferred[word] then return "main" end
+    end
+end
 
-    if debug_log then debug_log("Fonts guessing from:") end
-    for _, style in ipairs(track.styles) do
-        local name = style.name
-        if style.size > minimum and not blacklisted(name, blacklist) then
+local function matches(group, complete)
+    local result = {}
+    for _, style in ipairs(group.styles) do
+        local name = style.name:lower()
+        local base = name:match("^([^%-]+)%-")
+        local related = style.role or style.italic == "-1" or style.italic == "1" or (base and group.used[base])
+        if group.used[name] or (not complete and related) then
+            result[#result + 1] = style
+        end
+    end
+    return result
+end
+
+function detection.parse(header, blacklist, debug_log)
+    local track = { candidates = {}, total = 0, guess = {} }
+    local groups, primary, count = {}, 0, 0
+    local best
+    for _, style in ipairs(parse_styles(header)) do
+        local name = style.name:lower()
+        if not style.conflict and not blacklisted(name, blacklist) then
             local key = style.font .. "|" .. style.size
             local group = groups[key]
             if not group then
-                group = { font = style.font, size = style.size, styles = {}, named = 0, votes = 0, seen = {} }
+                group = { font = style.font, size = style.size, styles = {}, votes = 0, seen = {}, used = {} }
                 groups[key] = group
-                ordered[#ordered + 1] = group
+                count = count + 1
             end
             track.candidates[name] = group
+            style.role = role(name)
             group.styles[#group.styles + 1] = style
-            -- Arial is often an unused Aegisub template.
-            if preferred[name:lower()] and style.font:lower() ~= "arial" then
-                group.named = group.named + 1
-            end
-            if name:lower():find("default") then group.default = true end
-            if debug_log then
-                debug_log(string.format("Style: %s - %s, %s, %s, %s, %s, %s", name, style.font,
-                    style.size, style.primarycolour, style.secondarycolour, style.outlinecolour, style.backcolour))
+            if debug_log then debug_log(style.name, style.font, style.size) end
+            if style.role == "main" then group.named = true end
+            if style.role ~= "alternate" and not group.primary then
+                group.primary = true
+                primary, best = primary + 1, group
             end
         end
     end
-
-    if debug_log and #ordered > 0 then debug_log("Font+Size frequencies:") end
-    local best
-    for _, group in ipairs(ordered) do
-        if debug_log then debug_log("  " .. group.font .. "|" .. group.size .. ": " .. #group.styles) end
-        if better(group, best) then best = group end
+    -- A second family can be a completely unused template, even if named Default.
+    -- Do not briefly apply it while checking the actual events.
+    if primary == 1 and best.named and best.size >= 18 * detection.scale(header) then
+        track.guess = matches(best)
     end
-    track.guess = best and best.styles or {}
-    track.combinations = #ordered
+    -- A single unnamed style is a last resort for files without usable cues.
+    if primary == 1 and #best.styles == 1 and not best.named and count == 1 then
+        track.sole = best.styles
+    end
     return track
 end
 
-function detection.dialogue(event)
-    return event:match("^Dialogue:[^,]*,([^,]+),[^,]*,([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$")
+local function seconds(value)
+    local h, m, s = value:match("^%s*(%d+):(%d+):(%d+%.?%d*)%s*$")
+    if h then return h * 3600 + m * 60 + s end
 end
 
-function detection.visible(text)
-    return text:gsub("{[^}]*}", ""):match("%S")
+function detection.add(track, start, name, text)
+    name = trim(name):lower()
+    local group = track.candidates[name]
+    if not group or #text > 4096 then return end
+    if text:find("{", 1, true) then
+        if text:find("\\%a+%(") or text:find("\\p[1-9]") or text:find("\\f[snra]")
+            or text:find("\\[kK]") or text:find("\\an[1345679]") then return end
+        text = text:gsub("{[^}]*}", "")
+    end
+    if not text:find("%S") or text:find("♪", 1, true) then return end
+    group.used[name] = true
+    if group.seen[start] then return end
+    group.seen[start] = true
+    group.votes = group.votes + 1
+    track.total = track.total + 1
+    group.first = math.min(group.first or start, start)
+    group.last = math.max(group.last or start, start)
+    if not track.leader or group.votes > track.leader.votes then track.leader = group end
 end
 
-local function is_sign(text)
-    return text:match("\\[%a]+%(") or text:match("\\p[1-9]") or text:match("\\f[snra]")
-end
-
+-- mpv always formats ass-full in the standard order. External files can specify their own.
 function detection.add_lines(track, content)
-    for event in content:gmatch("[^\r\n]+") do
-        local start, name, text = detection.dialogue(event)
-        local group = name and track.candidates[name:match("^%s*(.-)%s*$")]
-        -- Count overlapping probes and layered subtitles once per font, size and start.
-        if group and not group.seen[start] and not is_sign(text) and detection.visible(text) then
-            group.seen[start] = true
-            group.votes = group.votes + 1
-            track.total = track.total + 1
-            local h, m, s = start:match("(%d+):(%d+):([%d%.]+)")
-            local seconds = h and h * 3600 + m * 60 + s or 0
-            group.first = math.min(group.first or seconds, seconds)
-            group.last = math.max(group.last or seconds, seconds)
-            if not track.leader or group.votes > track.leader.votes then track.leader = group end
+    local fields
+    for line in content:gmatch("[^\r\n]+") do
+        local spec = line:match("^%s*Format:%s*(.+)")
+        if spec then
+            fields = format(spec)
+            if fields[2] == "start" and fields[4] == "style" and fields[10] == "text" then fields = nil end
+        end
+        if line:match("^%s*%[Events%]") then fields = nil end
+        local body = line:match("^%s*Dialogue:%s*(.+)")
+        if body and #body <= 8192 then
+            local start, name, text
+            if fields then
+                local pos = 1
+                for _, key in ipairs(fields) do
+                    if key == "text" then text = body:sub(pos) break end
+                    local comma = body:find(",", pos, true)
+                    if not comma then break end
+                    if key == "start" then start = body:sub(pos, comma - 1) end
+                    if key == "style" then name = body:sub(pos, comma - 1) end
+                    pos = comma + 1
+                end
+            else
+                start, name, text = body:match("^[^,]*,([^,]+),[^,]*,([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$")
+            end
+            start = start and seconds(start)
+            if start and name and text then detection.add(track, start, name, text) end
         end
     end
 end
 
-function detection.result(track, partial)
+function detection.result(track, complete)
     local best = track.leader
-    if not best then return end
-    -- A sample needs a strong majority spread beyond a typical opening.
-    if partial and (best.votes < 16 or best.votes < 0.8 * track.total or best.last - best.first < 100) then
-        return
-    end
-
-    local matches = {}
-    for _, style in ipairs(track.styles) do
-        -- Signs can share the dialogue font. Only eligible styles may be replaced.
-        if track.candidates[style.name] and style.font == best.font and math.abs(style.size - best.size) <= 1 then
-            matches[#matches + 1] = style
-        end
-    end
-    return matches, best
+    if not best or best.votes < 0.8 * track.total then return end
+    if not complete and (best.votes < 4 or best.last - best.first < 100) then return end
+    if complete and not best.named and best.votes < 3 then return end
+    return matches(best, complete)
 end
 
 return detection

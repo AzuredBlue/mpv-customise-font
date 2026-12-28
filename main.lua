@@ -12,20 +12,14 @@ local selected = {}
 local scale = 1
 local existing_sub_style
 
--- Ignore delayed probe messages after switching tracks.
-local track_generation = 0
-local probe_timer, probe_observer, probe_track, probe_start, probe_readahead
-local PROBE_BATCH = 64
-local RAISED_READAHEAD = 3600
-local READAHEAD_LIMIT = 30
-local INDEX_LIMIT = 0.5
-local SIGNS_ONLY = 32
+local observer
+local INDEX_LIMIT = 0.18
 
 local options = {
     debug = false,
     set_sub_pos = true,
     only_modify_default_font = true,
-    raise_readahead = true,
+    raise_readahead = true, -- Accepted for compatibility. Detection never changes readahead.
     ass_font_size = 0, -- zero keeps the original size
     conserve_style_color = true,
     default_font_size = 44,
@@ -33,15 +27,16 @@ local options = {
     ass_index = 1,
     non_ass_index = 1,
     alternate_size = false,
-    blacklist = "sign;song;^ed;^op;title;^os;ending;opening;kfx;karaoke;eyecatch"
+    blacklist = ""
 }
 
 mpoptions.read_options(options, "customise_font")
 if not styles.ass[options.ass_index] then options.ass_index = 1 end
 if not styles.srt[options.non_ass_index] then options.non_ass_index = 1 end
 
-local blacklist = {}
+local blacklist
 for pattern in options.blacklist:gmatch("[^,;]+") do
+    blacklist = blacklist or {}
     blacklist[#blacklist + 1] = pattern:match("^%s*(.-)%s*$"):gsub("['\"]", "")
 end
 
@@ -112,7 +107,7 @@ local function prefix_style(overrides)
     return table.concat(parts, ",")
 end
 
-local function apply_ass_style()
+local function apply_ass_style(keep_position)
     local style = preview_style or styles.ass[options.ass_index]
     if not style then return end
 
@@ -149,284 +144,128 @@ local function apply_ass_style()
 
     set_property_if_diff("sub-ass-style-overrides", scaled_style)
 
-    if options.set_sub_pos then set_property_if_diff("sub-pos", 98) end
-end
-
-local function restore_readahead()
-    -- Leave it alone if the user changed it in the meantime
-    if probe_readahead and mp.get_property_number("demuxer-readahead-secs") == RAISED_READAHEAD then
-        mp.set_property_number("demuxer-readahead-secs", probe_readahead)
-    end
-    probe_readahead = nil
+    if options.set_sub_pos and not keep_position then set_property_if_diff("sub-pos", 98) end
 end
 
 local function stop_probe()
-    if probe_timer then
-        probe_timer:kill()
-        probe_timer = nil
-        mp.unobserve_property(probe_observer)
+    if observer then
+        mp.unobserve_property(observer)
+        observer = nil
     end
-    probe_track = nil
-    restore_readahead()
 end
 
-local function select_styles(matches, source, group, start)
+local function select_styles(matches, source)
     selected = matches
-    local names = {}
-    for i, style in ipairs(matches) do names[i] = style.name end
-    if not start then
-        print(string.format("Heuristic approach chose: replacing font '%s' (size %s) used by %d styles: %s",
-            group.font, group.size, #matches, table.concat(names, ", ")))
-        return
+    if options.debug and matches[1] then
+        local names = {}
+        for i, style in ipairs(matches) do names[i] = style.name end
+        print(string.format("%s chose %s (%s) for [%s]", source, matches[1].font, matches[1].size,
+            table.concat(names, ", ")))
     end
-    local elapsed = string.format(" (%.4fs)", mp.get_time() - start)
-    print(string.format("%s detected font: %s (Size: %s) used by [%s]%s",
-        source, group.font, group.size, table.concat(names, ", "), elapsed))
 end
 
--- Replace the guess once the checked dialogue has a clear winner. Returns true if it does.
-local function select_winner(track, source, start, partial)
-    local matches, group = detection.result(track, partial)
-    if not matches then return false end
-    select_styles(matches, source, group, start)
-    apply_ass_style()
-    return true
-end
-
-local function report_no_winner()
-    if options.debug then print("No clear dialogue winner, keeping the heuristic guess") end
-end
-
--- Empty events (no text, or only override tags) draw nothing, so they don't count as on screen
-local function visible_events(content)
-    local events = {}
-    for event in (content or ""):gmatch("[^\r\n]+") do
-        local _, _, text = detection.dialogue(event)
-        if detection.visible(text or event) then events[event] = true end
-    end
-    return events
-end
-
-local function probe_candidates(lines, probed)
-    local duration = mp.get_property_number("duration") or math.huge
-    local candidates = {}
-    for _, line in ipairs(lines) do
-        local length = (line["end"] or line.start) - line.start
-        -- Skip very short or long lines and the ending
-        if length >= 0.4 and length <= 9 and line.start < duration * 0.9 and not probed[line.start] then
-            table.insert(candidates, line)
-        end
-    end
-    return candidates
-end
-
--- Read cached future lines with their ASS style, without seeking.
--- Shifting sub-delay makes a future line the "current" one for sub-text/ass-full.
--- Everything runs as a single command list, so other scripts never see the temporary delay.
--- The video thread can still draw a frame in between, so subtitles are hidden during the list,
--- and it only runs when nothing is on screen, or right after every line on screen was replaced,
--- so no line that stays on screen can blink.
-local function probe_cached_lines(probed, replaced)
-    local now = mp.get_property_number("time-pos")
-    local delay = mp.get_property_number("sub-delay")
-    local visibility = mp.get_property("sub-visibility")
-    local lines = mp.get_property_native("sub-lines")
-    if not now or not delay or not visibility or not lines then
-        return
-    end
-
-    if not replaced then
-        if next(visible_events(mp.get_property("sub-text/ass-full"))) then return end
-        local sub_now = now - delay
-        local guard = 0.5 * mp.get_property_number("speed", 1)
-        for _, line in ipairs(lines) do
-            if line.start > sub_now - 0.05 and line.start < sub_now + guard then
-                return
+-- Observe actual events without changing the player's timing, visibility or cache.
+local function watch_dialogue(parsed, current)
+    local changes = 0
+    local overrides = mp.get_property("sub-ass-style-overrides")
+    local function update(_, content)
+        if observer ~= update or not content or content == "" then return end
+        changes = changes + 1
+        detection.add_lines(parsed, content)
+        local matches = detection.result(parsed)
+        if matches or parsed.total >= 64 or changes >= 256 then
+            stop_probe()
+            if matches and current() and mp.get_property("sub-ass-style-overrides") == overrides then
+                select_styles(matches, "Playback")
+                apply_ass_style(true)
             end
         end
     end
-
-    local candidates = probe_candidates(lines, probed)
-
-    -- Lines probed on earlier ticks are skipped, so each tick only reads newly cached lines
-    local count = math.min(PROBE_BATCH, #candidates)
-    if count == 0 then
-        -- Every cached line has been probed
-        return true
-    end
-
-    local name = mp.get_script_name()
-    local commands = { "no-osd set sub-visibility no" }
-    for i = 1, count do
-        -- Spread the probes over all cached lines
-        local line = candidates[math.floor((i - 0.5) * #candidates / count) + 1]
-        probed[line.start] = true
-        table.insert(commands, string.format("no-osd set sub-delay %.17g", now - (line.start + line["end"]) / 2))
-        table.insert(commands, string.format('expand-properties script-message-to %s probe-line %d "${sub-text/ass-full}"', name, track_generation))
-    end
-    table.insert(commands, string.format("no-osd set sub-delay %.17g", delay))
-    table.insert(commands, "no-osd set sub-visibility " .. visibility)
-    table.insert(commands, string.format("script-message-to %s probe-done %d", name, track_generation))
-    mp.command(table.concat(commands, "; "))
+    observer = update
+    mp.observe_property("sub-text/ass-full", "string", observer)
 end
 
-mp.register_script_message("probe-line", function(generation, text)
-    if tonumber(generation) == track_generation and probe_track then
-        detection.add_lines(probe_track, text)
-    end
-end)
-
-mp.register_script_message("probe-done", function(generation)
-    if tonumber(generation) ~= track_generation or not probe_track then return end
-    if select_winner(probe_track, "Cached subtitles", probe_start, true) then stop_probe() end
-end)
-
--- Fallback for everything the other routes can't read or finish in time: streams, files without
--- a subtitle index, slow drives and large external files.
-local function start_cache_probe(parsed, external, start_time)
-    -- Probing segmented files (ordered chapters, EDL, discs) would switch the subtitle segment for good
-    local demuxer = mp.get_property("current-demuxer")
-    if demuxer == "timeline" or demuxer == "disc"
-        or mp.get_property("play-direction") == "backward"
-        or mp.get_property_number("sub-speed", 1) ~= 1
-        or mp.get_property_number("sub-fps", 0) ~= 0 then
-        return
-    end
-
-    -- Without the cache only ~1s of embedded subtitles is read ahead, too little to probe.
-    -- If enabled, read further ahead while probing (still limited by demuxer-max-bytes).
-    -- External subtitle files are always loaded whole.
-    if options.raise_readahead and mp.get_property("cache") ~= "yes" and not external then
-        local readahead = mp.get_property_number("demuxer-readahead-secs")
-        if readahead and readahead < RAISED_READAHEAD then
-            probe_readahead = readahead
-            mp.set_property_number("demuxer-readahead-secs", RAISED_READAHEAD)
-        end
-    end
-
-    local probed = {}
-    -- How far the cache reached when every line in it had been probed
-    local probed_until = nil
-    probe_track = parsed
-    probe_start = start_time
-    local function probe(replaced)
-        if mp.get_time() - start_time > READAHEAD_LIMIT then
-            restore_readahead()
-        end
-
-        -- Wait until more lines could have been read, unless everything already is
-        local cache = mp.get_property_native("demuxer-cache-state") or {}
-        local cache_end = cache["cache-end"] or 0
-        local complete = external or cache["eof-cached"]
-        if probed_until and not complete and math.abs(cache_end - probed_until) < 10 then
-            return
-        end
-
-        probed_until = nil
-        if probe_cached_lines(probed, replaced) then
-            probed_until = cache_end
-            if complete then
-                report_no_winner()
-                stop_probe()
-            end
-        end
-    end
-    probe_timer = mp.add_periodic_timer(0.25, function() probe(false) end)
-
-    -- Back-to-back lines can leave no gap for minutes, so also probe when one replaces another
-    local on_screen
-    probe_observer = function(_, content)
-        local previous = on_screen
-        on_screen = visible_events(content)
-        if not previous then return end -- Initial value, not a change
-        for event in pairs(on_screen) do
-            if previous[event] then return end
-        end
-        probe(true)
-    end
-    mp.observe_property("sub-text/ass-full", "string", probe_observer)
-end
-
--- Bound synchronous reads on the script thread. Larger files use the cached lines.
-local function read_external_ass(path)
-    if not path or not path:lower():match("%.ass$") then return end
-    local limit = 4 * 1024 * 1024
-    local info = utils.file_info(path)
-    if not info or not info.is_file or info.size > limit then return end
-
+local function read_external(path, parsed)
     local file = io.open(path, "rb")
     if not file then return end
+    local limit = 512 * 1024
     local content = file:read(limit + 1)
     file:close()
-    if content and #content <= limit then return content end
+    if not content then return end
+    local complete = #content <= limit
+    if not complete then content = content:match("^(.*)[\r\n]") or "" end
+    detection.add_lines(parsed, content)
+    return detection.result(parsed, complete), complete and parsed.total == 0
 end
 
--- Read a few lines through the index of a local Matroska file, without waiting for mpv to cache them.
--- Returns true if there is nothing left to probe.
-local function read_indexed_lines(track, parsed, start)
-    local path = track.external and track["external-filename"] or mp.get_property("path")
-    local number = track["src-id"]
-    local info = path and number and utils.file_info(path)
-    if not info or not info.is_file then return end
-    local indexed = matroska.open(path, number)
+local function read_index(path, number, parsed)
+    local start = mp.get_time()
+    local indexed = matroska.open(path, number, mp.get_property_number("duration"))
     if not indexed then return end
 
-    -- Layered signs share their start time and dialogue rarely does, so read unshared lines first
-    local starts, single, shared = {}, {}, {}
-    for _, line in ipairs(indexed.lines) do starts[line.start] = (starts[line.start] or 0) + 1 end
-    for _, line in ipairs(probe_candidates(indexed.lines, {})) do
-        table.insert(starts[line.start] == 1 and single or shared, line)
-    end
-
-    local position, count, found = 0, 0, false
-    -- Reading competes with mpv for the drive and blocks the script, so leave slow ones to the cached lines
-    while not found and #single + #shared > 0 and mp.get_time() - start < INDEX_LIMIT do
-        local lines = #single > 0 and single or shared
-        -- Golden ratio steps keep the lines spread over the whole file, however many are read
-        position = (position + 0.618034) % 1
-        local line = table.remove(lines, math.floor(position * #lines) + 1)
-        detection.add_lines(parsed, matroska.read(indexed, line) or "")
-        found = select_winner(parsed, "Indexed subtitles", start, true)
-        count = count + 1
-        -- Tracks with dialogue show some in this many lines, so the rest must be signs
-        if count == SIGNS_ONLY and parsed.total == 0 then single, shared = {}, {} end
+    local lines, matches, read = indexed.lines, nil, 0
+    local count = math.min(24, #lines)
+    -- Take one line from each quarter in file order before filling the gaps.
+    local stride = math.ceil(count / 4)
+    for i = 0, stride * 4 - 1 do
+        if mp.get_time() - start >= INDEX_LIMIT then break end
+        local slot = (i % 4) * stride + math.floor(i / 4)
+        if slot < count then
+            local line = lines[math.floor((slot + 0.5) * #lines / count) + 1]
+            local name, text = matroska.read(indexed, line)
+            if name then
+                read = read + 1
+                detection.add(parsed, line.start, name, text)
+                if read == 12 and parsed.total == 0 then break end
+                matches = detection.result(parsed)
+                if matches then break end
+            end
+        end
     end
     indexed.file:close()
-
-    if found then return true end
-    if #single + #shared == 0 then
-        report_no_winner()
-        return true
-    end
+    return matches, read == count and parsed.total == 0
 end
 
 local function detect_ass(track)
     local header = mp.get_property("sub-ass-extradata") or ""
     selected = {}
-    if not options.only_modify_default_font then
-        scale = detection.scale(header)
+    scale = detection.scale(header)
+    if not options.only_modify_default_font or detection.signs_only(track) then return apply_ass_style() end
+
+    local parsed = detection.parse(header, blacklist, options.debug and print)
+    if not next(parsed.candidates) then return apply_ass_style() end
+    if parsed.guess[1] and not track.external then
+        select_styles(parsed.guess, "Styles")
         return apply_ass_style()
     end
 
-    local parsed = detection.parse(header, blacklist, options.debug and print)
-    scale = parsed.scale
-    if parsed.guess[1] then
-        select_styles(parsed.guess, "Heuristic", parsed.guess[1])
-    elseif options.debug then
-        print("No key was chosen!")
+    local media = mp.get_property("path")
+    local function current()
+        return mp.get_property("path") == media and mp.get_property_number("sid") == track.id
     end
-    apply_ass_style()
-    if parsed.combinations <= 1 then return end
-
-    local start_time = mp.get_time()
-    local content = track.external and read_external_ass(track["external-filename"])
-    if content then
-        detection.add_lines(parsed, content)
-        if select_winner(parsed, "External ASS", start_time, false) then return end
+    local overrides = mp.get_property("sub-ass-style-overrides")
+    local position = mp.get_property("sub-pos")
+    local path = media
+    if track.external then path = track["external-filename"] end
+    local matches, empty
+    if path and not path:find("://", 1, true) then
+        local info = utils.file_info(path)
+        if info and info.is_file then
+            if track.external and path:lower():match("%.ass$") then
+                matches, empty = read_external(path, parsed)
+            elseif track["src-id"] then
+                matches, empty = read_index(path, track["src-id"], parsed)
+            end
+        end
     end
-
-    if read_indexed_lines(track, parsed, start_time) then return end
-    start_cache_probe(parsed, track.external, start_time)
+    if not current() or mp.get_property("sub-ass-style-overrides") ~= overrides then return end
+    if matches then
+        select_styles(matches, "Subtitle events")
+    elseif not empty then
+        select_styles(parsed.total == 0 and parsed.sole or parsed.guess, "Styles")
+    end
+    apply_ass_style(mp.get_property("sub-pos") ~= position)
+    if not matches and not empty and #selected == 0 then watch_dialogue(parsed, current) end
 end
 
 -- Keep mpv's colors for presets that inherit them, including cancelled previews.
@@ -512,7 +351,6 @@ mp.observe_property("current-tracks/sub", "native", function(_, value)
         existing_sub_style = mp.get_property("sub-ass-style-overrides")
     end
 
-    track_generation = track_generation + 1
     stop_probe()
 
     ass_subtitle = value and value.codec == "ass"
@@ -525,6 +363,7 @@ mp.observe_property("current-tracks/sub", "native", function(_, value)
     end
 end)
 
+mp.register_event("start-file", stop_probe)
 mp.register_event("shutdown", save_config)
 
 local function reload()
