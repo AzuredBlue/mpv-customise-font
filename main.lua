@@ -4,6 +4,7 @@ local detection = require "detection"
 local matroska = require "matroska"
 local styles = require "styles"
 local editor = require "editor"
+local panel = require "panel"
 local preview_style
 local mpoptions = require "mp.options"
 
@@ -332,8 +333,7 @@ local function toggle_font_size()
     if editor.cancel then return end
     options.alternate_size = not options.alternate_size
     apply_style()
-    local mode = options.alternate_size and "Alt" or "Normal"
-    mp.osd_message((ass_subtitle and "ASS" or "SRT") .. " Font Size: " .. mode, 2)
+    panel.message(options.alternate_size and "Alternate size" or "Normal size")
 end
 
 local function current_index()
@@ -347,10 +347,9 @@ local function cycle_styles(direction)
     if count == 0 then return end
     options[key] = (options[key] - 1 + direction) % count + 1
     apply_style()
-    local name = styles.ass[current_index()]:match("FontName=([^,]+)") or "Default"
-    local message = ass_subtitle and ("ASS Style: " .. name .. " (" .. options.ass_index .. ")")
-        or ("SRT Style: " .. name)
-    mp.osd_message(message, 2)
+    local style = styles.ass[current_index()]
+    local name = styles.value(style, styles.fields[1]) or (style == "" and "Original" or "Default font")
+    panel.message(name, options[key] .. "/" .. count)
 end
 
 -- Change default font when the subtitles are changed
@@ -380,7 +379,10 @@ local function reload()
     package.loaded["styles"] = nil
     package.loaded["custom-styles"] = nil
     local updated = require("styles")
-    if updated.error then return mp.osd_message(updated.error, 5) end
+    if updated.error then
+        local style = updated.error:match("Style %d+")
+        return panel.message(style and ("Invalid " .. style:lower()) or "Reload failed", nil, 4)
+    end
     styles = updated
     cycle_styles(0)
 end

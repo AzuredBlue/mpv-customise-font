@@ -1,6 +1,7 @@
 local mp = require "mp"
 local overlay = mp.create_osd_overlay("ass-events")
 local editor = {}
+local panel = require "panel"
 
 local mouse_section = mp.get_script_name() .. "_editor_mouse"
 local channels = {"Red", "Green", "Blue", "Opacity"}
@@ -9,7 +10,7 @@ local bar_x, bar_width = 114, 272
 local row_height, slider_height = 24, 23
 
 local function escape(value)
-    return (tostring(value):gsub("[\\{}]", {["\\"]="\\\226\129\160", ["{"]="\\{", ["}"]="}\226\129\160"}))
+    return (tostring(value):gsub("[\1\r\n\253-\255]", ""):gsub("[\\{}]", {["\\"]="\\\226\129\160", ["{"]="\\{", ["}"]="}\226\129\160"}))
 end
 
 local function draw_picker(y, rgba, channel, rect, label)
@@ -35,7 +36,7 @@ function editor.open(styles, index, ass, size, preview)
     for i, source in ipairs(presets) do
         if source == index then position = i end
     end
-    if not presets[1] then return mp.osd_message("No editable subtitle styles") end
+    if not presets[1] then return panel.message("No editable styles") end
     index = presets[position]
 
     local fields, bindings = {}, {}
@@ -47,6 +48,7 @@ function editor.open(styles, index, ass, size, preview)
     local draft, focus, input, warning = styles.ass[index], 1
     local channel, dragging -- No selected channel means the picker is closed.
     local rows, sliders, scale_x, scale_y
+    local ui, view
 
     local function components()
         local field = fields[focus]
@@ -59,6 +61,18 @@ function editor.open(styles, index, ass, size, preview)
     end
 
     local function render()
+        local kind = fields[focus].kind
+        local hint
+        if kind == "text" then hint = #presets > 1 and "← → Style   Type font" or "Type a font" end
+        if kind == "color" then hint = channel and "← Close    ↑ ↓ Channel    − + Value" or "→ Open picker" end
+        if view then
+            view.focus, view.input, view.channel = focus, input, channel
+            view.hint, view.warning = warning or hint, warning
+            view.position, view.count = position, #presets
+            view.rgba, view.values = channel and components(), {}
+            for i, field in ipairs(fields) do view.values[i] = styles.value(draft, field) end
+            return ui.redraw()
+        end
         local w, h = mp.get_osd_size()
         if not w or w == 0 or h == 0 then return end
         local height = math.max(720, math.ceil(510 * h / w))
@@ -97,11 +111,7 @@ function editor.open(styles, index, ass, size, preview)
             end
         end
         mp.set_mouse_area(0, 0, math.ceil(436 / scale_x), math.ceil(y / scale_y), mouse_section)
-        local kind = fields[focus].kind
-        local hint = "← → Adjust"
-        if kind == "text" then hint = #presets > 1 and "← → Style   Type font" or "Type a font" end
-        if kind == "color" then hint = channel and "← Close    ↑ ↓ Channel    − + Adjust" or "→ Open picker" end
-        label(26, y + 6, 17, "CCCCCC", warning or (hint .. "    Enter Save    Esc Cancel"))
+        if warning or hint then label(26, y + 6, 17, "CCCCCC", warning or hint) end
         overlay.data = table.concat(lines, "\n")
         overlay:update()
     end
@@ -197,15 +207,37 @@ function editor.open(styles, index, ass, size, preview)
     end
 
     local function drag(_, pos)
-        if not dragging or not pos then return end
-        local fraction = (pos.x * scale_x - bar_x) / bar_width
+        if not pos then return end
+        if view and not dragging then
+            local hot = pos.hover and view.hit(pos) or nil
+            if view.hot ~= hot then
+                view.hot = hot
+                ui.redraw()
+            end
+        end
+        if not dragging then return end
+        local fraction = view and view.fraction(pos) or (pos.x * scale_x - bar_x) / bar_width
         adjust_channel(0, math.floor(fraction * 255 + 0.5))
     end
 
     local function click()
-        if not rows then return end
         local pos = mp.get_property_native("mouse-pos")
         if not pos then return end
+        if view then
+            local i, step = view.hit(pos)
+            if not i or (warning and input) then return end
+            view.down = i
+            if i > #fields then
+                channel, dragging = i - #fields, step
+                if dragging then return drag(nil, pos) end
+                return render()
+            end
+            local kind = fields[i].kind
+            select_field(i, kind == "color" and (i ~= focus or not channel))
+            if step or kind == "boolean" then adjust(step or 1) end
+            return
+        end
+        if not rows then return end
         local x, y = pos.x * scale_x, pos.y * scale_y
         if x < 12 or x > 436 then return end
         if sliders and y >= sliders and y < sliders + slider_height * #channels then
@@ -226,12 +258,33 @@ function editor.open(styles, index, ass, size, preview)
         end
     end
 
+    local function release()
+        dragging = false
+        if view then
+            view.down = nil
+            ui.redraw()
+        end
+    end
+
+    local function connect()
+        local current = panel.connect()
+        if current == ui then return end
+        if ui then ui.clear() else overlay:remove() end
+        ui, view, dragging = current, nil, false
+        if ui then
+            view = panel.new(ui, fields, channels, mouse_section)
+            ui.panel(view.paint)
+        end
+        render()
+    end
+
     local function close(selection)
         mp.disable_key_bindings(mouse_section)
         mp.unobserve_property(drag)
         mp.unobserve_property(render)
+        mp.unobserve_property(connect)
         for _, name in ipairs(bindings) do mp.remove_key_binding(name) end
-        overlay:remove()
+        if ui then ui.close() else overlay:remove() end
         editor.cancel = nil
         preview(nil, selection)
     end
@@ -246,7 +299,7 @@ function editor.open(styles, index, ass, size, preview)
             return render()
         end
         close(ass and index or position)
-        mp.osd_message(next(drafts) and "Subtitle styles saved" or "Subtitle style selected")
+        panel.message(next(drafts) and "Styles saved" or "Style selected")
     end
 
     -- Only capture editor shortcuts while the overlay is visible.
@@ -289,14 +342,19 @@ function editor.open(styles, index, ass, size, preview)
     end, {complex=true, repeatable=true})
     -- Confine mouse capture to the menu so mpv can still drag the window elsewhere.
     mp.set_key_bindings({
-        {"MBTN_LEFT", function() dragging = false end, click},
+        {"MBTN_LEFT", release, click},
         {"MBTN_LEFT_DBL", "ignore"},
     }, mouse_section, "force")
     mp.enable_key_bindings(mouse_section, "allow-hide-cursor")
     mp.observe_property("mouse-pos", "native", drag)
     mp.observe_property("osd-dimensions", "native", render)
+    mp.observe_property(panel.property, "native", connect)
     preview(draft)
-    render()
+    connect()
+    if not ui then
+        mp.osd_message("", 0)
+        render()
+    end
 end
 
 return editor

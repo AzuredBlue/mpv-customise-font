@@ -19,9 +19,13 @@ No other programs are needed. mpv 0.42 or newer is recommended for the playback 
 
 Press `k` to cycle forwards, `K` to cycle backwards, and `Ctrl+k` to toggle between the normal and alternate font size (the normal size multiplied by `alternate_font_scale`). You can also press `Ctrl+r` to reload the styles and apply any modifications you made to `custom-styles.lua` on-the-fly.
 
+When [expressive-osc](https://github.com/AzuredBlue/expressive-osc) provides its script UI, messages and the editor follow its theme automatically. The counter shows the preset position, and **Original** restores the file’s own ASS style. Without it, the script uses mpv messages and its built-in editor.
+
 ### Live editing
 
 Press `Alt+k` to edit styles live. Pause on a subtitle to see each change on the same line.
+
+Use ↑ and ↓ to choose a field. Type a value or use ← and →. On a color, press → to open the picker, then ↑ and ↓ to choose a channel and − or + to change it. Shift+← and Shift+→ change it by ten. You can also drag each slider. Page Up and Page Down switch presets without losing drafts.
 
 Enter saves edits directly to `custom-styles.lua`, creating it if needed. Esc discards pending changes. Existing ASS strings stay strings, and edits to table presets override shared defaults only for the selected preset. Setting Blur to Auto uses `blur = false` to override a shared blur value.
 
