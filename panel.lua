@@ -32,12 +32,13 @@ end
 local width, picker = 318, 308
 local track, length = 80, 174
 
-function panel.new(ui, fields, channels, section)
+function panel.new(ui, fields, channels, section, picker_section)
     local view, rows = {}, {}
     local draw = ui.draw
     local x, y, S, py
     local px = width + 8
-    local open = ui.spring(0, 330, 27, 0.005)
+    local open = ui.spring(0, 330, 27, 0.00015)
+    local picked, anchor, buttons = nil, nil, {}
     local toggle
 
     function view.fraction(pos)
@@ -52,7 +53,10 @@ function panel.new(ui, fields, channels, section)
         end
         if mx < 6 or mx > width - 6 or my < 6 or my >= #fields * 35 + 3 then return end
         local i = math.floor((my - 6) / 35) + 1
-        if i == 1 and view.count > 1 and mx < 100 then return i, mx < 53 and -1 or 1 end
+        if i == 1 and view.count > 1 then
+            if mx < 38 then return i, -1 end
+            if mx > 68 and mx < 100 then return i, 1 end
+        end
         if type(fields[i].kind) == "number" then
             if mx > width - 40 then return i, 1 end
             if mx > width - 138 and mx < width - 104 then return i, -1 end
@@ -60,19 +64,39 @@ function panel.new(ui, fields, channels, section)
         return i
     end
 
-    function view.paint(put, theme, w, h, dt, p, a)
+    function view.paint(emit, theme, w, h, dt, p)
         local C = theme.colors
         local height = #fields * 35 + 9
-        local left = math.min(theme.left * theme.scale, w * 0.15)
+        x = math.min(theme.left * theme.scale, w * 0.15)
         y = math.min(theme.top * theme.scale, h * 0.3)
         local room = h - y - math.min(theme.bottom * theme.scale, h * 0.22)
-        S = math.min(theme.scale, (w - left - math.min(theme.right * theme.scale, w * 0.15)) / (width + 8 + picker), room / (height + 40))
-        x = left - (1 - p) * 12 * S
-        py = math.min(height - 149, math.max(0, (view.focus - 1) * 35 - 52))
+        local available = w - x - math.min(theme.right * theme.scale, w * 0.15)
+        S = math.min(theme.scale, available / (width + 8 + picker), room / (height + 40))
+        if view.channel then
+            local center = 22 + (view.focus - 1) * 35
+            py = math.min(height - 149, math.max(0, center - 74))
+            picked, anchor = view.channel, center - py
+        end
+        local side = view.channel and py
+        if view.side ~= side or view.x ~= x or view.y ~= y or view.scale ~= S then
+            local areas = {}
+            local function area(id, dx, dy, wide, tall)
+                local x0, y0 = math.floor(x + dx * S), math.floor(y + dy * S)
+                local x1, y1 = math.ceil(x + (dx + wide) * S), math.ceil(y + (dy + tall) * S)
+                mp.set_mouse_area(x0, y0, x1, y1, id)
+                areas[#areas+1] = {x0=x0, y0=y0, x1=x1, y1=y1}
+            end
+            area(section, 0, 0, width, height)
+            if side then area(picker_section, px, py, picker, 149)
+            else mp.set_mouse_area(0, 0, 0, 0, picker_section) end
+            ui.capture(view.down ~= nil, areas)
+            view.side, view.x, view.y, view.scale = side, x, y, S
+        end
+        local put, a = ui.grow(emit, C, S, x, y, width * S, height * S, p)
         local function row(i, left, top, wide, first, last, chosen)
             rows[i] = rows[i] or {}
             rows[i].chosen = chosen
-            ui.row(put, C, S, rows[i], view.hot == i, view.down == i, first, last,
+            ui.row(put, C, S, rows[i], view.hot == i, view.down == i and type(view.pressed) ~= "number", first, last,
                 x + (left + 6) * S, y + top * S, (wide - 12) * S, a, nil, dt)
         end
         local function label(text, left, cy, ink, align, size, weight, clip)
@@ -82,18 +106,28 @@ function panel.new(ui, fields, channels, section)
         local function box(left, top, wide, tall, radius, fill)
             put(draw.shape(draw.rect(x + left * S, y + top * S, wide * S, tall * S, radius * S), fill, a))
         end
-        ui.plate(put, S, x, y, width * S, height * S, 20 * S, a, C.surface)
+        local function button(i, dx, cy, icon, step)
+            local id = i * step
+            local scale = buttons[id] or ui.spring(1, 312, 28)
+            buttons[id] = scale
+            local hot = view.hot == i and view.button == step
+            local down = hot and view.down == i and view.pressed == step
+            scale.t = down and 0.9 or hot and 1.12 or 1
+            local z = scale:step(dt)
+            local radius = 11 * z
+            if hot then box(dx - radius, cy - radius, 2 * radius, 2 * radius, radius, down and C.primary or C.tone) end
+            put(draw.icon(icon, x + dx * S, y + cy * S, 0.86 * S * z, 0, down and C.on_primary or C.ink, a))
+        end
         for i, field in ipairs(fields) do
             local cy = 22 + (i - 1) * 35
             local selected = view.focus == i
             row(i, 0, cy - 16, width, i == 1, i == #fields, selected)
-            local ink = selected and view.hot ~= i and C.primary or C.ink
             if i == 1 and view.count > 1 then
-                label("‹", 22, cy, ink, 5, 20)
-                label(view.position .. "/" .. view.count, 53, cy, ink, 5, 12, 600)
-                label("›", 84, cy, ink, 5, 20)
+                button(i, 22, cy, "left", -1)
+                label(view.position .. "/" .. view.count, 53, cy, C.ink, 5, 12, 600)
+                button(i, 84, cy, "right", 1)
             else
-                label(field.label, 18, cy, ink)
+                label(field.label, 18, cy, C.ink)
             end
             local value = view.values[i]
             if field.kind == "boolean" then
@@ -110,8 +144,8 @@ function panel.new(ui, fields, channels, section)
                     box(width - 47, cy - 9, 28, 18, 9, ui.color.hex((value or ""):sub(1, 7)) or C.box)
                 elseif field.kind ~= "text" then
                     right, align, room = width - 72, 5, 62
-                    label("−", width - 121, cy, ink, 5, 16)
-                    label("+", width - 23, cy, ink, 5, 16)
+                    button(i, width - 121, cy, "minus", -1)
+                    button(i, width - 23, cy, "plus", 1)
                 end
                 if selected and view.input then
                     local edge = right + (align == 5 and room / 2 or 0)
@@ -126,33 +160,31 @@ function panel.new(ui, fields, channels, section)
                 end
             end
         end
-        if view.hint then
-            local text, wide = draw.fit(view.hint, 12 * S, 500, (width - 24) * S)
-            ui.plate(put, S, x, y + (height + 8) * S, wide + 24 * S, 32 * S, 16 * S, a, C.surface)
-            label(text, 12, height + 24, view.warning and C.primary or C.dim, 4, 12)
-        end
-        if view.channel then
-            open.t = 1
-            local slide = open:step(dt)
-            a = a * math.min(1, slide)
-            local left = px + (1 - slide) * 12
-            ui.plate(put, S, x + left * S, y + py * S, picker * S, 149 * S, 20 * S, a, C.surface)
-            for j, name in ipairs(channels) do
-                local cy = py + 22 + (j - 1) * 35
-                local selected = j == view.channel
-                row(#fields + j, left, cy - 16, picker, j == 1, j == #channels, selected)
-                label(name, left + 18, cy, selected and view.hot ~= #fields + j and C.primary or C.ink)
-                label(tostring(view.rgba[j]), left + picker - 18, cy, C.ink, 6, 13, 600)
-                ui.slider(put, C, S * 0.8, x + (left + track) * S, y + (cy - 16) * S, length / 0.8,
-                    length / 0.8 * view.rgba[j] / 255, selected and view.down == #fields + j, a)
+        if view.hint and p > 0.94 then
+            local arrows = not view.warning and fields[view.focus].kind == "color"
+            local inset = arrows and (view.channel and 48 or 34) or 12
+            local text, wide = draw.fit(view.hint, 12 * S, 500, (width - inset - 12) * S)
+            a = math.min(1, (p - 0.94) / 0.06)
+            local cy = height * math.max(1, p) + 24
+            ui.plate(emit, S, x, y + (cy - 16) * S, wide + (inset + 12) * S, 32 * S, 16 * S, a, C.surface)
+            put = emit
+            if arrows then
+                put(draw.icon(view.channel and "minus" or "arrow", x + 19 * S, y + cy * S, 0.8 * S, 0, C.dim, a))
+                if view.channel then put(draw.icon("plus", x + 34 * S, y + cy * S, 0.8 * S, 0, C.dim, a)) end
             end
-        else
-            open:set(0)
+            label(text, inset, cy, view.warning and C.primary or C.dim, 4, 12)
         end
-        local right = left + (view.channel and px + picker or width) * S
-        if view.right ~= right or view.y ~= y or view.left ~= left then
-            mp.set_mouse_area(math.floor(left), math.floor(y), math.ceil(right), math.ceil(y + height * S), section)
-            view.right, view.y, view.left = right, y, left
+        open.t = view.channel and 1 or 0
+        local f = math.min(p, open:step(dt))
+        if f <= 0 then open:set(0) return end
+        put, a = ui.grow(emit, C, S, x + px * S, y + py * S, picker * S, 149 * S, f, anchor * S)
+        for j, name in ipairs(channels) do
+            local cy = py + 22 + (j - 1) * 35
+            row(#fields + j, px, cy - 16, picker, j == 1, j == #channels, j == picked)
+            label(name, px + 18, cy, C.ink)
+            label(tostring(view.rgba[j]), px + picker - 18, cy, C.ink, 6, 13, 600)
+            ui.slider(put, C, S * 0.8, x + (px + track) * S, y + (cy - 16) * S, length / 0.8,
+                length / 0.8 * view.rgba[j] / 255, view.down == #fields + j, a)
         end
     end
     return view

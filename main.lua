@@ -348,8 +348,15 @@ local function cycle_styles(direction)
     options[key] = (options[key] - 1 + direction) % count + 1
     apply_style()
     local style = styles.ass[current_index()]
-    local name = styles.value(style, styles.fields[1]) or (style == "" and "Original" or "Default font")
-    panel.message(name, options[key] .. "/" .. count)
+    if style == "" then return panel.message("Original") end
+    local position = options[key]
+    if ass_subtitle then
+        count = #styles.editable
+        for i, index in ipairs(styles.editable) do
+            if index == position then position = i break end
+        end
+    end
+    panel.message(styles.value(style, styles.fields[1]) or "Default font", position .. "/" .. count)
 end
 
 -- Change default font when the subtitles are changed

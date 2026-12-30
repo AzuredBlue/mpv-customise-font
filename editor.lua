@@ -4,6 +4,7 @@ local editor = {}
 local panel = require "panel"
 
 local mouse_section = mp.get_script_name() .. "_editor_mouse"
+local picker_section = mouse_section .. "_picker"
 local channels = {"Red", "Green", "Blue", "Opacity"}
 local accents = {"7070FF", "89DD70", "FFAB70", "FFFFFF"}
 local bar_x, bar_width = 114, 272
@@ -48,7 +49,7 @@ function editor.open(styles, index, ass, size, preview)
     local draft, focus, input, warning = styles.ass[index], 1
     local channel, dragging -- No selected channel means the picker is closed.
     local rows, sliders, scale_x, scale_y
-    local ui, view
+    local ui, view, repeat_button
 
     local function components()
         local field = fields[focus]
@@ -67,9 +68,12 @@ function editor.open(styles, index, ass, size, preview)
         if kind == "color" then hint = channel and "← Close    ↑ ↓ Channel    − + Value" or "→ Open picker" end
         if view then
             view.focus, view.input, view.channel = focus, input, channel
-            view.hint, view.warning = warning or hint, warning
+            view.hint = warning or (kind == "text" and "Type a font name"
+                or kind == "color" and (channel and "Value" or "Open picker"))
+            view.warning = warning
             view.position, view.count = position, #presets
-            view.rgba, view.values = channel and components(), {}
+            if channel then view.rgba = components() end
+            view.values = {}
             for i, field in ipairs(fields) do view.values[i] = styles.value(draft, field) end
             return ui.redraw()
         end
@@ -209,9 +213,10 @@ function editor.open(styles, index, ass, size, preview)
     local function drag(_, pos)
         if not pos then return end
         if view and not dragging then
-            local hot = pos.hover and view.hit(pos) or nil
-            if view.hot ~= hot then
-                view.hot = hot
+            local hot, button
+            if pos.hover then hot, button = view.hit(pos) end
+            if view.hot ~= hot or view.button ~= button then
+                view.hot, view.button = hot, button
                 ui.redraw()
             end
         end
@@ -226,7 +231,9 @@ function editor.open(styles, index, ass, size, preview)
         if view then
             local i, step = view.hit(pos)
             if not i or (warning and input) then return end
-            view.down = i
+            view.hot, view.button = i, step
+            view.down, view.pressed = i, step
+            ui.capture(true)
             if i > #fields then
                 channel, dragging = i - #fields, step
                 if dragging then return drag(nil, pos) end
@@ -235,6 +242,17 @@ function editor.open(styles, index, ass, size, preview)
             local kind = fields[i].kind
             select_field(i, kind == "color" and (i ~= focus or not channel))
             if step or kind == "boolean" then adjust(step or 1) end
+            if step and type(kind) == "number" then
+                local rate = mp.get_property_number("input-ar-rate", 40)
+                if rate <= 0 then return end
+                local delay = mp.get_property_number("input-ar-delay", 200) / 1000
+                repeat_button = mp.add_timeout(delay, function()
+                    if view.hot ~= i or view.button ~= step or focus ~= i then return end
+                    adjust(step)
+                    repeat_button.timeout = 1 / rate
+                    repeat_button:resume()
+                end)
+            end
             return
         end
         if not rows then return end
@@ -260,8 +278,11 @@ function editor.open(styles, index, ass, size, preview)
 
     local function release()
         dragging = false
+        if repeat_button then repeat_button:kill() repeat_button = nil end
         if view then
-            view.down = nil
+            view.down, view.pressed = nil, nil
+            ui.capture(false)
+            drag(nil, mp.get_property_native("mouse-pos"))
             ui.redraw()
         end
     end
@@ -269,10 +290,14 @@ function editor.open(styles, index, ass, size, preview)
     local function connect()
         local current = panel.connect()
         if current == ui then return end
-        if ui then ui.clear() else overlay:remove() end
+        if ui then
+            release()
+            mp.set_mouse_area(0, 0, 0, 0, picker_section)
+            ui.clear()
+        else overlay:remove() end
         ui, view, dragging = current, nil, false
         if ui then
-            view = panel.new(ui, fields, channels, mouse_section)
+            view = panel.new(ui, fields, channels, mouse_section, picker_section)
             ui.panel(view.paint)
         end
         render()
@@ -280,6 +305,8 @@ function editor.open(styles, index, ass, size, preview)
 
     local function close(selection)
         mp.disable_key_bindings(mouse_section)
+        mp.disable_key_bindings(picker_section)
+        if repeat_button then repeat_button:kill() end
         mp.unobserve_property(drag)
         mp.unobserve_property(render)
         mp.unobserve_property(connect)
@@ -306,7 +333,9 @@ function editor.open(styles, index, ass, size, preview)
     local function bind(key, fn, flags)
         local name = "style_editor_" .. key
         bindings[#bindings+1] = name
-        mp.add_forced_key_binding(key, name, fn, flags)
+        mp.add_forced_key_binding(key, name, function(event)
+            if not ui or not ui.menu then fn(event) end
+        end, flags)
     end
     local function pair(previous, next_key, action, step, repeatable)
         local flags = repeatable and {repeatable = true} or nil
@@ -341,11 +370,14 @@ function editor.open(styles, index, ass, size, preview)
         if e.event == "down" or e.event == "repeat" or e.event == "press" then append(e.key_text) end
     end, {complex=true, repeatable=true})
     -- Confine mouse capture to the menu so mpv can still drag the window elsewhere.
-    mp.set_key_bindings({
-        {"MBTN_LEFT", release, click},
-        {"MBTN_LEFT_DBL", "ignore"},
-    }, mouse_section, "force")
-    mp.enable_key_bindings(mouse_section, "allow-hide-cursor")
+    for _, section in ipairs({mouse_section, picker_section}) do
+        mp.set_key_bindings({
+            {"MBTN_LEFT", release, click},
+            {"MBTN_LEFT_DBL", "ignore"},
+        }, section, "force")
+        mp.set_mouse_area(0, 0, 0, 0, section)
+        mp.enable_key_bindings(section, "allow-hide-cursor")
+    end
     mp.observe_property("mouse-pos", "native", drag)
     mp.observe_property("osd-dimensions", "native", render)
     mp.observe_property(panel.property, "native", connect)
