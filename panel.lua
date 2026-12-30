@@ -18,9 +18,8 @@ function panel.connect()
 end
 
 function panel.message(text, detail, seconds)
-    local ui = panel.connect()
-    if ui then
-        ui.message(text, detail, seconds)
+    if mp.get_property_native(panel.property) then
+        mp.commandv("script-message-to", "expressive_osc", "message", text, detail or "", seconds or 2)
     else
         local plain = text:gsub("[\1\253-\255]", "")
         local stop = plain:find("[^\128-\191]", 49)
