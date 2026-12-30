@@ -37,9 +37,10 @@ function panel.new(ui, fields, channels, section, picker_section)
     local draw = ui.draw
     local x, y, S, py
     local px = width + 8
-    local open = ui.spring(0, 330, 27, 0.00015)
+    local open = ui.spring(0, 330, 27, 0.0006)
     local picked, anchor, buttons = nil, nil, {}
     local toggle
+    local still = {} -- what the panel was last drawn in full for
 
     function view.fraction(pos)
         return ((pos.x - x) / S - px - track) / length
@@ -64,7 +65,7 @@ function panel.new(ui, fields, channels, section, picker_section)
         return i
     end
 
-    function view.paint(emit, theme, w, h, dt, p)
+    function view.paint(emit, theme, w, h, dt, p, _, emit_above)
         local C = theme.colors
         local height = #fields * 35 + 9
         x = math.min(theme.left * theme.scale, w * 0.15)
@@ -92,7 +93,13 @@ function panel.new(ui, fields, channels, section, picker_section)
             ui.capture(view.down ~= nil, areas)
             view.side, view.x, view.y, view.scale = side, x, y, S
         end
-        local put, a = ui.grow(emit, C, S, x, y, width * S, height * S, p)
+        -- A dragged slider changes only its own row and that of its color, so the others are not drawn again.
+        local now = {theme, w, h, p, view.focus, view.channel, view.position, view.warning}
+        local only = still.rest and (view.down or 0) > #fields
+        for i = 1, 8 do only = only and still[i] == now[i] end
+        local a, clip, target = 1, ""
+        if not only then a, clip = ui.grow(emit, C, S, x, y, width * S, height * S, p) end
+        local function put(event) if event then target(clip .. event) end end
         local function row(i, left, top, wide, first, last, chosen)
             rows[i] = rows[i] or {}
             rows[i].chosen = chosen
@@ -118,9 +125,10 @@ function panel.new(ui, fields, channels, section, picker_section)
             if hot then box(dx - radius, cy - radius, 2 * radius, 2 * radius, radius, down and C.primary or C.tone) end
             put(draw.icon(icon, x + dx * S, y + cy * S, 0.86 * S * z, 0, down and C.on_primary or C.ink, a))
         end
-        for i, field in ipairs(fields) do
+        local function entry(i, field)
             local cy = 22 + (i - 1) * 35
             local selected = view.focus == i
+            target = selected and emit_above or emit
             row(i, 0, cy - 16, width, i == 1, i == #fields, selected)
             if i == 1 and view.count > 1 then
                 button(i, 22, cy, "left", -1)
@@ -160,14 +168,15 @@ function panel.new(ui, fields, channels, section, picker_section)
                 end
             end
         end
-        if view.hint and p > 0.94 then
+        for i, field in ipairs(fields) do if not only or i == view.focus then entry(i, field) end end
+        if view.hint and p > 0.94 and not only then
             local arrows = not view.warning and fields[view.focus].kind == "color"
             local inset = arrows and (view.channel and 48 or 34) or 12
             local text, wide = draw.fit(view.hint, 12 * S, 500, (width - inset - 12) * S)
             a = math.min(1, (p - 0.94) / 0.06)
             local cy = height * math.max(1, p) + 24
             ui.plate(emit, S, x, y + (cy - 16) * S, wide + (inset + 12) * S, 32 * S, 16 * S, a, C.surface)
-            put = emit
+            clip, target = "", emit
             if arrows then
                 put(draw.icon(view.channel and "minus" or "arrow", x + 19 * S, y + cy * S, 0.8 * S, 0, C.dim, a))
                 if view.channel then put(draw.icon("plus", x + 34 * S, y + cy * S, 0.8 * S, 0, C.dim, a)) end
@@ -176,16 +185,27 @@ function panel.new(ui, fields, channels, section, picker_section)
         end
         open.t = view.channel and 1 or 0
         local f = math.min(p, open:step(dt))
-        if f <= 0 then open:set(0) return end
-        put, a = ui.grow(emit, C, S, x + px * S, y + py * S, picker * S, 149 * S, f, anchor * S)
-        for j, name in ipairs(channels) do
+        if f <= 0 then
+            open:set(0)
+            still = {}
+            return
+        end
+        if not only then a, clip = ui.grow(emit, C, S, x + px * S, y + py * S, picker * S, 149 * S, f, anchor * S) end
+        local function slider(j, name)
             local cy = py + 22 + (j - 1) * 35
+            target = j == picked and emit_above or emit
             row(#fields + j, px, cy - 16, picker, j == 1, j == #channels, j == picked)
             label(name, px + 18, cy, C.ink)
             label(tostring(view.rgba[j]), px + picker - 18, cy, C.ink, 6, 13, 600)
             ui.slider(put, C, S * 0.8, x + (px + track) * S, y + (cy - 16) * S, length / 0.8,
                 length / 0.8 * view.rgba[j] / 255, view.down == #fields + j, a)
         end
+        for j, name in ipairs(channels) do if not only or j == picked then slider(j, name) end end
+        if not only then
+            still = now
+            still.rest = not ui.moving
+        end
+        return only
     end
     return view
 end
