@@ -105,3 +105,7 @@ With `only_modify_default_font=yes`, the script leaves forced tracks and tracks 
 Partial samples need at least four distinct start times, 80% of eligible votes and a spread of at least 100 seconds. This reduces the chance of mistaking an opening song for dialogue. Positioned text, drawings, karaoke and inline font changes do not vote. The size cutoff applies only to immediate header guesses.
 
 A provisional guess covers all eligible styles sharing the selected font and exact size. Confirmed overrides are more selective. The script includes recognized dialogue variants such as italics and flashbacks, and avoids adding unrelated styles just because the font matches. ASS overrides apply to an entire style. If a release uses one style for both signs and speech, they cannot be separated this way.
+
+## Tests
+
+Run `luajit tests/run.lua` from this folder to check dialogue detection and ASS scaling.
