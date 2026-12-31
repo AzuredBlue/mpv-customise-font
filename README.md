@@ -4,13 +4,15 @@ A script for MPV that allows you to modify the font easily, cycling between your
 Supports scaling for PlayRes, adding LayoutRes, and only modifying the default font.
 Works for both ASS and non-ASS (SRT, etc.) subtitles. Saves your changes as well.
 
+![The same subtitle shown in six fonts while cycling through presets with expressive-osc](https://raw.githubusercontent.com/AzuredBlue/mpv-customise-font/media/demo.webp)
+
 ## Installation
 
 Git clone the repository inside your scripts folder:
 
 ```sh
 cd ~/.config/mpv/scripts
-git clone https://github.com/AzuredBlue/mpv-customise-font.git
+git clone --single-branch https://github.com/AzuredBlue/mpv-customise-font.git
 ```
 
 No other programs are needed. mpv 0.42 or newer is recommended for the playback fallback. Local Matroska and external ASS detection do not require `sub-text/ass-full` (see [How it works](#how-it-works)).
